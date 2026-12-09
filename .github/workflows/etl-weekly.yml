@@ -42,16 +42,16 @@ jobs:
 
       - name: Incremental contratos
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.year == '' }}
-        # Un reintento: el origen se recarga a diario y, si ocurre durante la
-        # foto, la corrida aborta sin escribir nada (es idempotente).
-        run: uv run secop etl incremental || (sleep 900 && uv run secop etl incremental)
+        # Un reintento SÓLO si el origen se recargó durante la foto (código 75: la
+        # corrida aborta antes de escribir). Cualquier otro fallo termina el paso.
+        run: ./.github/scripts/con-reintento.sh uv run secop etl incremental
 
       - name: Incremental interadministrativos
         # always(): corre aunque falle el paso de contratos (bases independientes).
         if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.year == '') }}
         run: >-
+          ./.github/scripts/con-reintento.sh
           uv run secop etl incremental --base interadministrativos
-          || (sleep 900 && uv run secop etl incremental --base interadministrativos)
 
       - name: Re-procesar un año
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.year != '' }}

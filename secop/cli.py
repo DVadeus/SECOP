@@ -17,7 +17,8 @@ Los comandos de ETL y de consulta aceptan ``--base contratos|interadministrativo
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -57,6 +58,23 @@ def _store(target: str):
     from secop.storage import get_store
 
     return get_store(target)
+
+
+#: Código de salida cuando el origen se recargó durante la descarga (EX_TEMPFAIL
+#: de sysexits). El workflow reintenta sólo en ese caso.
+EXIT_SOURCE_RELOADED = 75
+
+
+@contextmanager
+def _retryable() -> Iterator[None]:
+    """Convierte ``SourceReloadedError`` en el código de salida 75."""
+    from secop.extract import SourceReloadedError
+
+    try:
+        yield
+    except SourceReloadedError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        raise typer.Exit(code=EXIT_SOURCE_RELOADED) from exc
 
 
 def _base(name: str):
@@ -107,14 +125,15 @@ def etl_backfill(
     from secop.pipeline import backfill
 
     chosen = _base(base)  # antes que el store: una base inválida no toca nada
-    result = backfill(
-        _store(target),
-        start_year=start,
-        end_year=end,
-        force=force,
-        only_year=year,
-        base=chosen,
-    )
+    with _retryable():
+        result = backfill(
+            _store(target),
+            start_year=start,
+            end_year=end,
+            force=force,
+            only_year=year,
+            base=chosen,
+        )
     _print_run_result(result)
 
 
@@ -136,7 +155,8 @@ def etl_incremental(
     from secop.pipeline import incremental
 
     chosen = _base(base)  # antes que el store: una base inválida no toca nada
-    result = incremental(_store(target), chosen, max_minutes=max_minutos)
+    with _retryable():
+        result = incremental(_store(target), chosen, max_minutes=max_minutos)
     _print_run_result(result)
 
 

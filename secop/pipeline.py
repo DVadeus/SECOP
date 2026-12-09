@@ -30,6 +30,7 @@ import pandas as pd
 from secop import diff, history, lake
 from secop import index as id_index
 from secop.bases import CONTRATOS, STRATEGY_FULL_REFRESH, Base
+from secop.budget import Budget
 from secop.extract import (
     fetch_all_checked,
     fetch_by_ids,
@@ -63,6 +64,9 @@ class RunResult:
     partitions: dict[str, int] = field(default_factory=dict)
     new_watermark: str | None = None
     skipped: list[str] = field(default_factory=list)
+    #: Ids que quedaron sin descargar por el presupuesto de tiempo (los toma la
+    #: corrida siguiente: el diff los vuelve a encontrar).
+    pending: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -120,6 +124,7 @@ def _write_manifest(store: ObjectStore, state: PipelineState, base: Base) -> Non
         "watermark": state.ultima_actualizacion,
         "row_counts": state.row_counts,
         "total_rows": sum(state.row_counts.values()),
+        "pendientes": state.pendientes,
     }
     payload = json.dumps(manifest, indent=2, ensure_ascii=False)
     store.put_bytes(base.manifest_key, payload.encode("utf-8"))
@@ -163,6 +168,7 @@ def _finish(
     elif (top := id_index.max_watermark(idx)) is not None:
         state.ultima_actualizacion = top.isoformat()
     state.schema_version = SCHEMA_VERSION
+    state.pendientes = result.pending
     save_state(store, state, base)
     _write_manifest(store, state, base)
     store.delete(base.run_marker_key)
@@ -355,7 +361,9 @@ def _chunks(items: list[str], size: int) -> list[list[str]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
-def incremental(store: ObjectStore, base: Base = CONTRATOS) -> RunResult:
+def incremental(
+    store: ObjectStore, base: Base = CONTRATOS, *, max_minutes: float | None = None
+) -> RunResult:
     """Pone el lake al día con el origen sin borrar nada.
 
     Baja la foto ligera del origen, la compara con el índice (``secop.diff``)
@@ -363,9 +371,13 @@ def incremental(store: ObjectStore, base: Base = CONTRATOS) -> RunResult:
     partición: contratos nuevos aunque no tengan ``ultima_actualizacion``,
     ``unknown`` que ya tienen fecha, cambios de año y versiones más nuevas.
     Una base ``full_refresh`` se baja completa y se fusiona por contenido.
+
+    Con ``max_minutes`` deja de descargar antes del límite y termina limpia; lo
+    que falta queda en ``result.pending`` y lo encuentra la corrida siguiente.
     """
     if base.strategy == STRATEGY_FULL_REFRESH:
         return _full_refresh(store, base, mode="incremental")
+    budget = Budget(max_minutes)
     result = RunResult(mode="incremental")
     idx = _begin(store, "incremental", base)
     run_at = datetime.now(UTC)
@@ -373,7 +385,11 @@ def incremental(store: ObjectStore, base: Base = CONTRATOS) -> RunResult:
     snapshot = fetch_snapshot(diff.snapshot_columns(base), base=base)
     to_fetch = diff.ids_to_fetch(snapshot, idx, base)
     del snapshot
-    for chunk in _chunks(to_fetch, FETCH_CHUNK_IDS):
+    for n, chunk in enumerate(_chunks(to_fetch, FETCH_CHUNK_IDS)):
+        if not budget.can_fetch_more():
+            result.pending = len(to_fetch) - n * FETCH_CHUNK_IDS
+            budget.log_stop(result.pending)
+            break
         df = to_dataframe(fetch_by_ids(chunk, base=base), base)
         idx, written, applied = _apply_batch(store, idx, df, run_at, base)
         _record(result, written, applied)

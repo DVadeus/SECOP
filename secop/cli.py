@@ -124,12 +124,19 @@ def etl_incremental(
     base: Annotated[
         str, typer.Option(help="Base: 'contratos' o 'interadministrativos'.")
     ] = "contratos",
+    max_minutos: Annotated[
+        float | None,
+        typer.Option(
+            help="Presupuesto de tiempo: deja de descargar antes del límite, "
+            "termina limpia y deja el resto como pendientes para la próxima corrida."
+        ),
+    ] = None,
 ) -> None:
     """Compara el origen con el lake y descarga lo nuevo o cambiado. No borra nada."""
     from secop.pipeline import incremental
 
     chosen = _base(base)  # antes que el store: una base inválida no toca nada
-    result = incremental(_store(target), chosen)
+    result = incremental(_store(target), chosen, max_minutes=max_minutos)
     _print_run_result(result)
 
 
@@ -186,6 +193,11 @@ def _print_run_result(result: object) -> None:
         f"[bold]{result.contracts_written:,}[/bold]"
     )
     console.print(f"Watermark: [bold]{_watermark_text(result.new_watermark)}[/bold]")
+    if result.pending:
+        console.print(
+            f"[yellow]Presupuesto agotado: quedan {result.pending:,} ids para la "
+            "próxima corrida (la corrida terminó limpia).[/yellow]"
+        )
 
 
 def _watermark_text(value: str | None) -> str:

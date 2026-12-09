@@ -31,6 +31,8 @@ class PipelineState:
     last_run_utc: str | None = None
     row_counts: dict[str, int] = field(default_factory=dict)
     schema_version: str | None = None
+    #: Ids que la última corrida dejó sin descargar por su presupuesto de tiempo.
+    pendientes: int = 0
 
     @property
     def watermark(self) -> datetime | None:

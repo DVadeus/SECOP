@@ -97,15 +97,17 @@ class QueryEngine:
 
         Con ``dedup`` muestra una sola fila por esas columnas (la de primera
         detección): el historial se escribe en archivos nuevos por anexo y un
-        reintento puede repetir una versión.
+        reintento puede repetir una versión. Nunca lee respaldos (``backup/``):
+        con ``--path`` el glob es recursivo y los encontraría.
         """
         if not self._glob_has_files(glob):
             logger.debug("Sin archivos para la vista %s (%s)", name, glob)
             return
         sql = (
             f"CREATE OR REPLACE VIEW {name} AS "
-            f"SELECT * FROM read_parquet('{_q(glob)}', "
-            f"hive_partitioning => true, union_by_name => true)"
+            f"SELECT * EXCLUDE (filename) FROM read_parquet('{_q(glob)}', "
+            f"hive_partitioning => true, union_by_name => true, filename => true) "
+            f"WHERE NOT contains(replace(filename, '\\', '/'), '/backup/')"
         )
         if dedup:
             sql += (

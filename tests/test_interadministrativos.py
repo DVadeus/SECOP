@@ -59,10 +59,11 @@ def _rows(store: LocalStore, partition: str) -> list[tuple[str, str, float]]:
 
 
 def _history(store: LocalStore) -> pd.DataFrame:
+    stem = INTER.data_file.removesuffix(".parquet")
     keys = [
         k
         for k in store.list_keys("raw/contratos_historial")
-        if k.endswith(INTER.data_file)
+        if k.rsplit("/", 1)[-1].startswith(stem)
     ]
     if not keys:
         return pd.DataFrame()

@@ -7,8 +7,10 @@ inyección de dependencias para testear, y uso de ``get_settings()``.
 from __future__ import annotations
 
 import logging
+import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pandas as pd
@@ -29,6 +31,10 @@ STABLE_ORDER = ":id"
 
 # Ids por petición en fetch_by_ids: acota el largo de la URL del "in (...)".
 ID_BATCH_SIZE = 200
+
+# Peticiones simultáneas en las descargas paralelas (foto ligera y por id). La
+# descarga por id es ~1,15 s por petición: 590 mil ids eran ~57 min en serie.
+FETCH_WORKERS = 4
 
 
 def _headers() -> dict[str, str]:
@@ -154,15 +160,17 @@ def fetch_snapshot(
     Lanza :class:`SourceReloadedError` si el origen se recargó mientras tanto.
     """
     before = source_version(session, base)
+    select = ", ".join(columns)
+    if session is None:
+        pages: Iterable[list[dict[str, Any]]] = fetch_pages_parallel(
+            "1=1", select=select, page_size=page_size, base=base
+        )
+    else:
+        pages = iter_pages(
+            "1=1", session=session, page_size=page_size, select=select, base=base
+        )
     frames = [pd.DataFrame(columns=list(columns))]
-    for page in iter_pages(
-        "1=1",
-        session=session,
-        page_size=page_size,
-        select=", ".join(columns),
-        base=base,
-    ):
-        frames.append(pd.DataFrame.from_records(page, columns=list(columns)))
+    frames += [pd.DataFrame.from_records(p, columns=list(columns)) for p in pages]
     _ensure_not_reloaded(before, source_version(session, base))
     return pd.concat(frames, ignore_index=True)
 
@@ -186,10 +194,89 @@ def fetch_all_checked(
     Lanza :class:`SourceReloadedError` si el origen se recargó mientras tanto.
     """
     before = source_version(session, base)
-    records = fetch_data("1=1", session=session, page_size=page_size, base=base)
+    if session is None:
+        pages = fetch_pages_parallel("1=1", page_size=page_size, base=base)
+        records = [r for page in pages for r in page]
+    else:
+        records = fetch_data("1=1", session=session, page_size=page_size, base=base)
     _ensure_not_reloaded(before, source_version(session, base))
     logger.info("Descargadas %d filas de %s", len(records), base.name)
     return records
+
+
+# --------------------------------------------------------------------------- #
+# Descargas en paralelo                                                       #
+# --------------------------------------------------------------------------- #
+class _ThreadSessions:
+    """Una ``requests.Session`` por hilo (no son seguras entre hilos)."""
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+        self._all: list[requests.Session] = []
+        self._lock = threading.Lock()
+
+    def get(self) -> requests.Session:
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = requests.Session()
+            self._local.session = session
+            with self._lock:
+                self._all.append(session)
+        return session
+
+    def close(self) -> None:
+        for session in self._all:
+            session.close()
+
+
+def _count(where_clause: str, session: requests.Session, base: Base) -> int:
+    params = {"$select": "count(*) AS n", "$where": where_clause}
+    rows = _request_with_retry(base.resource_url, params, session).json()
+    return int(rows[0]["n"]) if rows else 0
+
+
+def fetch_pages_parallel(
+    where_clause: str,
+    *,
+    select: str | None = None,
+    page_size: int | None = None,
+    base: Base = CONTRATOS,
+    workers: int = FETCH_WORKERS,
+) -> list[list[dict[str, Any]]]:
+    """Todas las páginas de ``where_clause``, ``workers`` a la vez, en orden.
+
+    Cuenta las filas y pide cada página por ``$offset`` con el mismo ``$order``
+    estable que ``iter_pages``. Si el origen se recarga en medio, las páginas
+    no son consistentes: quien llama debe verificar ``source_version``.
+    """
+    size = page_size or get_settings().socrata_page_size
+    sessions = _ThreadSessions()
+
+    def page(offset: int) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {
+            "$where": where_clause,
+            "$order": STABLE_ORDER,
+            "$limit": size,
+            "$offset": offset,
+        }
+        if select:
+            params["$select"] = select
+        return _request_with_retry(base.resource_url, params, sessions.get()).json()
+
+    try:
+        total = _count(where_clause, sessions.get(), base)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pages = list(pool.map(page, range(0, total, size)))
+    finally:
+        sessions.close()
+    logger.info(
+        "Descargadas %d filas de %s en %d páginas (%d en paralelo)",
+        sum(len(p) for p in pages),
+        base.name,
+        len(pages),
+        workers,
+    )
+    return pages
 
 
 def _soql_in(column: str, values: Sequence[str]) -> str:
@@ -203,18 +290,43 @@ def fetch_by_ids(
     session: requests.Session | None = None,
     batch_size: int = ID_BATCH_SIZE,
     base: Base = CONTRATOS,
+    workers: int = FETCH_WORKERS,
 ) -> list[dict[str, Any]]:
-    """Descarga las filas completas de ``ids`` en lotes de ``batch_size``."""
+    """Descarga las filas completas de ``ids`` en lotes de ``batch_size``.
+
+    Sin ``session`` hace ``workers`` peticiones a la vez (una sesión por hilo);
+    con ``session`` (p.ej. en pruebas) va en secuencia. El orden se conserva.
+    """
+    chunks = [ids[i : i + batch_size] for i in range(0, len(ids), batch_size)]
+    if session is not None or workers <= 1:
+        records = _fetch_chunks_sequential(chunks, session, base)
+    else:
+        sessions = _ThreadSessions()
+
+        def one(chunk: Sequence[str]) -> list[dict[str, Any]]:
+            where = _soql_in(base.key, chunk)
+            return fetch_data(where, session=sessions.get(), base=base)
+
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                records = [r for part in pool.map(one, chunks) for r in part]
+        finally:
+            sessions.close()
+    logger.info("Descargados %d registros de %d ids", len(records), len(ids))
+    return records
+
+
+def _fetch_chunks_sequential(
+    chunks: list[Sequence[str]], session: requests.Session | None, base: Base
+) -> list[dict[str, Any]]:
     owns_session = session is None
     session = session or requests.Session()
     records: list[dict[str, Any]] = []
     try:
-        for start in range(0, len(ids), batch_size):
-            chunk = ids[start : start + batch_size]
+        for chunk in chunks:
             where = _soql_in(base.key, chunk)
             records.extend(fetch_data(where, session=session, base=base))
     finally:
         if owns_session:
             session.close()
-    logger.info("Descargados %d registros de %d ids", len(records), len(ids))
     return records

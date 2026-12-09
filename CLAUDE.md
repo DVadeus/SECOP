@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 Guía para trabajar en este repositorio y registro del análisis del código.
-Última revisión: 2026-10-12 (rama `feat/vista-combinada`).
+Última revisión: 2026-12-09 (rama `fix/incremental-volumen`).
 
 ## Qué es
 
@@ -33,8 +33,10 @@ uv run basedpyright secop                 # modo "standard"
 # Todos aceptan --base contratos|interadministrativos (por defecto contratos);
 # query e info también --base todas (vista combinada contratos_todos)
 uv run secop etl backfill --start 2018 --end 2026 --target r2 [--year Y --force]
-uv run secop etl incremental [--target local] [--base interadministrativos]
+uv run secop etl incremental [--target local] [--base interadministrativos] [--max-minutos 90]
+uv run secop etl revisar [--max-minutos 90]   # revisión completa mensual (contratos)
 uv run secop etl reparar [--aplicar]      # sin --aplicar sólo informa
+uv run secop etl separar-formato [--aplicar] [--desde 2026-10-26]  # migración única
 uv run secop query --nit-entidad 900475780 --year-from 2024 -o out.xlsx [--source local --path DIR]
 uv run secop query --base interadministrativos --plataforma SECOP_I -o conv.xlsx
 uv run secop query --base todas --nit-entidad 900475780 --solo-interadministrativos -o unp.xlsx
@@ -43,16 +45,17 @@ uv run secop sql "SELECT year, count(*) FROM contratos GROUP BY 1" [-o out.csv]
 uv run secop info [--source local]
 ```
 
-Estado: 129 tests pasan, ruff y basedpyright sin errores.
+Estado: 162 tests pasan, ruff y basedpyright sin errores.
 
 ## Arquitectura
 
 ```
-Socrata ─► foto ligera (id, ua, fecha_inicio) ─► diff vs índice ─► fetch_by_ids
+Socrata ─► foto ligera (id, ua, fecha_inicio) ─► diff vs índice ─► fetch_by_ids (paralelo)
                                                                         │
-                                       transform ─► _apply_batch (reglas entre particiones)
+                    transform ─► stage_batch (Spool en disco) ─► apply_spool (1 vez/partición)
                                                                         │
          raw/contratos/year=*/data.parquet  ◄── merge_versions ──► raw/contratos_historial/
+                                                    └─ noise.format_only ──► …_historial_formato/
          state/id_index.parquet · state/contratos.json · _manifest.json
                                                                         │
                     query.engine (DuckDB: vistas contratos y contratos_historial) ─► export
@@ -62,17 +65,22 @@ Socrata ─► foto ligera (id, ua, fecha_inicio) ─► diff vs índice ─► 
 |---|---|
 | `secop/bases.py` | `Base` (dataclass congelada): dataset, `data_file` por partición, claves de estado/índice/manifest/marca, clave, versión, fecha de partición, `SchemaSpec`, `strategy` (`snapshot_diff`/`full_refresh`), `grouped`, `column_pairs` (mapeo a contratos), `recency_column`, `platform_column`. `CONTRATOS` (rutas originales) e `INTERADMINISTRATIVOS`. Todas las funciones reciben `base` (por defecto `CONTRATOS`). |
 | `secop/config.py` | Constantes de contratos (alias de `CONTRATOS`) y `Settings` (pydantic-settings, `.env` en la raíz; `get_settings()` cacheado). |
-| `secop/extract.py` | `iter_pages`/`fetch_data` (`$order=:id`, 4 reintentos, `$select` opcional). `fetch_snapshot` (foto ligera, verifica `rowsUpdatedAt` antes y después → `SourceReloadedError`). `fetch_by_ids` (`id_contrato in (...)`, 200 por petición). `fetch_all_checked` (dataset completo con la misma verificación; `full_refresh`). |
+| `secop/extract.py` | `iter_pages`/`fetch_data` (`$order=:id`, 4 reintentos, `$select` opcional). `fetch_pages_parallel` (`count(*)` y páginas por `$offset`, `FETCH_WORKERS=4`, una sesión por hilo). `fetch_snapshot` (foto ligera, verifica `rowsUpdatedAt` antes y después → `SourceReloadedError`). `fetch_by_ids` (`id_contrato in (...)`, 200 por petición, en paralelo sin `session`). `fetch_where_checked` (cualquier `$where`, paralelo y verificado; `fetch_all_checked` la usa para `full_refresh`). |
 | `secop/schema.py` / `transform.py` | Clasificación de columnas y tipado de registros crudos. Nunca rellena NULLs. |
-| `secop/lake.py` | Partición `year=YYYY` por `fecha_de_inicio_del_contrato` (nulo o fuera de `[2000, año+2]` → `year=unknown`). `merge_versions`: una versión por id (gana `ultima_actualizacion` mayor; empate → la recién llegada) y devuelve las perdedoras con contenido distinto. `upsert_partition` escribe historial **antes** que la partición y nunca elimina ids. `move_out_ids` saca ids de una partición pasándolos al historial. En bases `grouped` (`_merge_groups`) la versión es el contrato completo (multiconjunto de hashes de fila) y todas sus filas van a la partición del año válido más temprano. `upsert` devuelve `MergeResult` (`changed`, `applied`); si nada cambió no reescribe. |
-| `secop/history.py` | Historial anexable en `raw/contratos_historial/detectado=YYYY-MM-DD/`; columnas `year`, `historial_motivo` (`version_reemplazada`, `fecha_completada`, `fecha_eliminada_en_origen`), `historial_detectado_utc`, `historial_hash`. Idempotente por hash de contenido (`None`≡`NaN`). |
+| `secop/lake.py` | Partición `year=YYYY` por `fecha_de_inicio_del_contrato` (nulo o fuera de `[2000, año+2]` → `year=unknown`). `merge_versions`: una versión por id (gana `ultima_actualizacion` mayor; empate → la recién llegada) y devuelve las perdedoras con contenido distinto. `upsert_partition` escribe historial **antes** que la partición y nunca elimina ids. `move_out_ids` saca ids de una partición pasándolos al historial. En bases `grouped` (`_merge_groups`) la versión es el contrato completo (multiconjunto de hashes de fila) y todas sus filas van a la partición del año válido más temprano. `upsert` devuelve `MergeResult` (`changed`, `applied`); si nada cambió (ni contratos nuevos ni versiones existentes reemplazadas) no reescribe. `_record_superseded`: las versiones de sólo formato (`noise.format_only`) van al archivo aparte y, con `hidden_motivo` (revisión), los cambios con la misma columna de versión van con ese motivo. |
+| `secop/history.py` | Historial anexable en `raw/contratos_historial/detectado=YYYY-MM-DD/`: cada anexo es un archivo nuevo (`part_key`: `<stem>-<HHMMSSffffff>-<año>-<motivo>.parquet`), nunca se lee ni reescribe; con `archive=True` va a `raw/contratos_historial_formato/`. Columnas `year`, `historial_motivo` (`version_reemplazada`, `fecha_completada`, `fecha_eliminada_en_origen`, `cambio_sin_fecha`, `cambio_formato_origen`), `historial_detectado_utc`, `historial_hash` (`None`≡`NaN`). Las vistas deduplican por `DEDUP_KEY` (hash, year, motivo). |
+| `secop/noise.py` | `format_only(old, new, base)`: diferencias sólo de formato del origen (fecha del mismo día, número < 1, `Base.bulk_filled_columns` que estaba vacía, `Base.relabeled_null_columns` a nulo). `equal` nula-segura. |
+| `secop/spool.py` | `Spool`: lotes descargados en Parquet temporales por partición destino (más los de fecha eliminada y `dated_ids`); se aplica una vez al final. |
+| `secop/budget.py` | `Budget(max_minutes)`: `can_fetch_more()` deja `APPLY_RESERVE_MINUTES=25` para aplicar. |
+| `secop/review.py` | Revisión completa mensual: unidades `AAAA-MM` (2018 → año del ciclo) + `cola`, aplicadas por trimestre con `hidden_motivo=cambio_sin_fecha`; avance en `PipelineState.revision` (`ciclo`, `hechos`, `completa`); recarga del origen → reintento y si no, unidad pendiente. Sólo `snapshot_diff`. |
+| `secop/separate.py` | Migración única `separar-formato`: baja el historial del periodo, busca la sucesora de cada versión (siguiente del historial o vigente del lake), clasifica por año y cubetas (DuckDB), y con `apply` respalda, escribe el archivo de formato y reescribe cada archivo de historial verificando conteos. |
 | `secop/index.py` | Índice `state/id_index.parquet`: una fila por (id, partición) con su `ultima_actualizacion`. Reconstruible desde el lake (`build_from_lake`, ~30 s en R2). Da `row_counts` y el watermark informativo. |
-| `secop/diff.py` | DuckDB: qué ids bajar comparando la foto con el índice (no está en su partición destino; versión más nueva; origen borró la fecha y trae versión nueva). |
-| `secop/pipeline.py` | `_apply_batch` aplica las reglas entre particiones. `backfill()` (por año, reanudable, siempre fusiona), `incremental()` (foto → diff → fetch por lotes de 50.000 ids), `repair()` (saca de `unknown` los ids que ya están con fecha, con respaldo). Bases `full_refresh`: `_full_refresh` (baja todo y fusiona por contenido; `backfill` ignora años). `_begin`/`_finish` gestionan la marca, índice, estado y manifest de cada base. |
-| `secop/state.py` | `PipelineState` en `state/contratos.json`. `ultima_actualizacion` es **informativo** (máximo del índice); la extracción no depende de él. |
+| `secop/diff.py` | DuckDB: qué ids bajar comparando la foto con el índice (no está en su partición destino; versión más nueva; origen borró la fecha y trae versión nueva). `same_day_updates`: cuántos sólo cambian la hora del mismo día (aviso > 100.000). |
+| `secop/pipeline.py` | `stage_batch` clasifica un lote y lo acopia; `apply_spool` aplica las reglas entre particiones con una escritura por partición (`_apply_batch` = ambos). `backfill()` (por año, reanudable, siempre fusiona), `incremental(max_minutes=)` (foto → diff → fetch por lotes de 50.000 ids hasta agotar el presupuesto → aplicar; `pending`), `repair()` (saca de `unknown` los ids que ya están con fecha, con respaldo). Bases `full_refresh`: `_full_refresh` (baja todo y fusiona por contenido; `backfill` ignora años). `begin_run`/`finish_run` gestionan la marca, índice, estado y manifest de cada base (`pendientes` sólo los escribe el incremental). `month_where`/`tail_where`. |
+| `secop/state.py` | `PipelineState` en `state/contratos.json`. `ultima_actualizacion` es **informativo** (máximo del índice); la extracción no depende de él. También `pendientes`, `actualizaciones_mismo_dia` y `revision`. |
 | `secop/storage/` | Protocolo `ObjectStore` y `R2Store` (boto3) / `LocalStore` (escritura atómica). |
-| `secop/query/` | `QueryEngine`: una vista por base (`contratos`, `interadministrativos`, glob `year=*/<data_file>`) y su `*_historial`, sólo si hay archivos (`has_view`/`require_view`). `filters.build_query(spec, base)` / `build_history_query`: filtros con nombres de contratos traducidos con `column_map` (`UnsupportedFilterError` si no hay columna); `--nit-entidad` en interadministrativos vía `codigo_entidad` de contratos (sólo SECOP II); `plataforma`. `combined.py`: vista `contratos_todos` (ambas bases, sólo con `--base todas`/`sql`; `TODAS` como destino de filtros, `solo_interadministrativos`). Exportador por extensión. |
-| `secop/cli.py` | Typer: `etl backfill|incremental|reparar`, `query`, `historial`, `sql`, `info`; `--base` y `--plataforma`. |
+| `secop/query/` | `QueryEngine`: una vista por base (`contratos`, `interadministrativos`, glob `year=*/<data_file>`), su `*_historial` (deduplicada) y `contratos_historial_formato`, sólo si hay archivos (`has_view`/`require_view`); todas excluyen rutas con `/backup/`. `filters.build_query(spec, base)` / `build_history_query`: filtros con nombres de contratos traducidos con `column_map` (`UnsupportedFilterError` si no hay columna); `--nit-entidad` en interadministrativos vía `codigo_entidad` de contratos (sólo SECOP II); `plataforma`. `combined.py`: vista `contratos_todos` (ambas bases, sólo con `--base todas`/`sql`; `TODAS` como destino de filtros, `solo_interadministrativos`). Exportador por extensión. |
+| `secop/cli.py` | Typer: `etl backfill|incremental|revisar|reparar|separar-formato`, `query`, `historial`, `sql`, `info`; `--base`, `--plataforma`, `--max-minutos`. `SourceReloadedError` → código de salida 75 (`_retryable`). |
 
 Reglas entre particiones (`pipeline._apply_batch`):
 
@@ -82,10 +90,13 @@ Reglas entre particiones (`pipeline._apply_batch`):
 - Año real → sin fecha en el origen: se conserva la versión con fecha; la nueva va al
   historial (`fecha_eliminada_en_origen`).
 
-CI: `.github/workflows/etl-weekly.yml` corre `etl incremental` (contratos) y luego
-`etl incremental --base interadministrativos` (`if: always()`: corre aunque falle el
-primero) los lunes 06:00 UTC; cada paso con un reintento a los 15 min (p.ej. por recarga
-del origen); timeout 120 min. Con `workflow_dispatch` + `year` hace
+CI: `.github/workflows/etl-weekly.yml`, lunes 06:00 UTC: `etl incremental
+--max-minutos 90` (contratos, límite del paso 125 min), luego `etl incremental --base
+interadministrativos` (`if: always()`, 25 min) y `etl revisar --max-minutos 90` (sólo
+si lo anterior terminó bien; 105 min; no hace nada si el mes está completo). Los dos
+incrementales pasan por `.github/scripts/con-reintento.sh`: un reintento a los 15 min
+**sólo** con código 75 (recarga del origen). Job de 270 min; `checkout@v7` y
+`setup-uv@v10.4.2` (Node 24). Con `workflow_dispatch` + `year` hace
 `backfill --year Y --force` de contratos (fusiona, no borra).
 
 ## Convenciones
@@ -119,6 +130,9 @@ Detalle en `memory-bank/datasetContract.md` e `incrementalStrategy.md`.
   nunca partirlo entre años ni versionarlo por fila.
 - Un id nunca debe estar a la vez en `year=unknown` y en un año real.
 - Historial antes que partición; índice, estado y manifest al final; marca de corrida.
+- El historial sólo se anexa (un archivo nuevo por anexo); la única reescritura es la
+  migración `separar-formato`, con respaldo y conteos verificados. Las versiones de
+  sólo formato van a `*_historial_formato`, no se borran.
 - Nunca rellenar NULLs. Tiempos tratados como UTC (naive en Parquet).
 - `year` es string (partición Hive); usar `TRY_CAST(year AS INTEGER)`.
 - Si se cambian tipos o columnas en `schema.py`, subir `SCHEMA_VERSION`.
@@ -203,12 +217,36 @@ Defectos del código y etapa que los corrigió (commits del PR #1, `fix/integrid
 10. El aviso de cambio de año saltaba también con contratos ya conocidos en dos años →
     sólo avisa de cambios nuevos (rama `fix/reporte-incremental`).
 
+Corridas #8–#14 canceladas por tiempo (análisis del 2026-12-09, rama
+`fix/incremental-volumen`; detalle en `memory-bank/incrementalStrategy.md`):
+
+| Evidencia | Medida |
+|---|---|
+| Paso que falla | "Incremental contratos", 120 min y cancelado en #8 (10-26) … #14 (12-07); #6 y #7 en 23 y 31 min |
+| Causa | El origen pasó `ultima_actualizacion` de sólo fecha a fecha y hora: 3.717.246 filas con hora, 0 a medianoche; `10:57` del mismo día es "más nuevo" que `00:00` → ~3,7 M contratos "actualizados" de una vez |
+| Volumen | 330–674 mil versiones reemplazadas por corrida (antes 4–17 mil); 3.775.081 en 7 semanas |
+| Amplificadores | descarga por id secuencial (~57 min por 590 mil ids); cada partición grande reescrita por lote; historial del día releído y reescrito en cada anexo (hasta 221 MB) |
+| Consecuencias | proceso huérfano escribiendo tras el límite; estado y manifest del 2026-10-19; marca pendiente; índice reconstruido cada lunes |
+| Pendientes al 2026-12-09 | **0** (el rezago terminó por sí solo; sólo faltaba cerrar estado, manifest y marca) |
+| Ruido | 2.695.487 de 3.775.081 versiones (71,4 %) son sólo formato (`separar-formato`, informe contra R2); en la muestra, el 18,6 % trae cambios de fondo sin nueva fecha |
+
+Corrección por etapas (un commit cada una): presupuesto y cierre limpio; reintento
+sólo con código 75; acopio y una escritura por partición; historial multiarchivo;
+descargas en paralelo (foto 1.596 → 347 s; por id ~6×); separación del ruido de
+formato; migración `separar-formato`; revisión mensual; workflow; pruebas; documentos.
+
 Pendientes / limitaciones conocidas:
 
-- Una fila con `ultima_actualizacion` nula que cambia otros campos sin cambiar de
-  partición no es detectable (no hay señal); un `backfill --year Y --force` la recoge.
+- Tras integrar `fix/incremental-volumen`, con confirmación del usuario y en R2:
+  respaldo + `secop etl separar-formato --aplicar`; `secop etl incremental` para cerrar
+  estado, manifest y marca; primera `secop etl revisar`; comprobar la siguiente
+  corrida de Actions.
+- Los cambios sin nueva `ultima_actualizacion` (o con ella nula) se detectan sólo en
+  la revisión mensual, no en el incremental semanal.
+- `documentos_tipo` "No definido" (918.914 filas) queda NULL: la columna se tipa como
+  booleana Si/No. Documentado, sin cambio de esquema.
 - Cada partición tocada se reescribe completa (contrato de un archivo por partición);
-  `year=2025` pesa ~380 MB.
+  `year=2025` pesa ~380 MB. La revisión mensual la reescribe una vez por trimestre.
 - Interpolación en `$where` de Socrata con f-strings: sólo valores internos (fechas,
   ids escapados), nunca entrada de usuario. `secop sql` ejecuta SQL arbitrario por
   diseño (herramienta local).

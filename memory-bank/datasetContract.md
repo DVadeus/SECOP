@@ -27,11 +27,26 @@ compacted file **per base** per partition. Each reader globs only its own file
 (`year=*/data.parquet`, `year=*/interadministrativos.parquet`), so views never mix and
 legacy `part-*.parquet` are ignored.
 
-`raw/contratos_historial/detectado=YYYY-MM-DD/<data_file>` — replaced versions per base,
-with `year` (partition of origin), `historial_motivo`, `historial_detectado_utc`,
-`historial_hash`. Append-only.
+`raw/contratos_historial/detectado=YYYY-MM-DD/<stem>-<HHMMSSffffff>-<year>-<motivo>.parquet`
+— replaced versions per base (`<stem>` = `data` or `interadministrativos`), with `year`
+(partition of origin), `historial_motivo`, `historial_detectado_utc`, `historial_hash`.
+Append-only: every append is a new file, existing files are never rewritten (except by
+the one-off `separar-formato` migration, with backup). Files written before Dec-2026
+are named `<data_file>` (one per day) and are still read. Views glob
+`detectado=*/<stem>*.parquet` and show each (`historial_hash`, `year`,
+`historial_motivo`) once.
 
-`backup/<timestamp>/` — repair backups.
+`historial_motivo`: `version_reemplazada`, `fecha_completada`,
+`fecha_eliminada_en_origen`, `cambio_sin_fecha` (monthly review: content changed but
+the version column did not).
+
+`raw/contratos_historial_formato/detectado=YYYY-MM-DD/…` — same layout and columns,
+motivo `cambio_formato_origen`: replaced versions that only differ by source format
+(see `incrementalStrategy.md`). Not deleted, kept apart so the history shows real
+changes. View `contratos_historial_formato`.
+
+`backup/<timestamp>/` — backups (repair, format migration). Views exclude any path
+containing `/backup/`.
 
 Storage
 
@@ -48,6 +63,10 @@ UTC
 Null Handling
 
 Never replace NULL values automatically.
+
+Known typing gap: since Oct-2026 the source publishes `documentos_tipo` with three
+values ("Si", "No", "No definido"), but the column is typed as a Si/No boolean, so
+"No definido" (918,914 rows) is stored as NULL. Documented, schema unchanged.
 
 Deletion
 
@@ -74,6 +93,13 @@ a real year.
 
 Column mapping between bases and the combined query view `contratos_todos` (both bases
 in one query, no data stored): `columnMapping.md`.
+
+State
+
+`state/<base>.json` also stores `pendientes` (ids the last incremental left for the
+next run because of its time budget), `actualizaciones_mismo_dia` (ids "updated" only
+by the time of the same day) and `revision` (monthly review progress). The manifest
+repeats `pendientes` and `actualizaciones_mismo_dia`.
 
 Watermark
 

@@ -28,12 +28,14 @@ pandas DataFrame ──► Excel / CSV / Parquet
 | Módulo | Rol |
 |---|---|
 | `secop/bases.py` | Definición de cada base: dataset, archivo por partición, claves de estado, esquema, estrategia y mapeo de columnas. |
-| `secop/extract.py` | Cliente Socrata: paginación estable (`$order=:id`) y reintentos. |
+| `secop/extract.py` | Cliente Socrata: paginación estable (`$order=:id`), reintentos y descargas en paralelo (4 peticiones, una sesión por hilo). |
 | `secop/transform.py` + `secop/schema.py` | JSON crudo → DataFrame tipado (fechas, numéricos, booleanos `Si/No`, categóricas). Tolerante a *schema drift*. |
 | `secop/storage/` | Abstracción de objetos: `R2Store` (boto3) y `LocalStore`. |
 | `secop/lake.py` | Escritura Parquet **compactada**: `drop_duplicates(id_contrato, keep=última ultima_actualizacion)`. Un `data.parquet` por partición. |
 | `secop/state.py` | Watermark (`ultima_actualizacion`) en el object store. |
-| `secop/pipeline.py` | `backfill()` (histórico, reanudable, mes a mes) e `incremental()` (upsert por partición). |
+| `secop/pipeline.py` | `backfill()` (histórico, reanudable, mes a mes) e `incremental()` (con presupuesto de tiempo; acopia en disco y reescribe cada partición una vez). |
+| `secop/review.py` | Revisión completa mensual: detecta cambios que el origen hizo sin actualizar `ultima_actualizacion`. |
+| `secop/noise.py` / `secop/separate.py` | Clasificador de versiones que sólo difieren por formato del origen y migración única del historial. |
 | `secop/query/` | Motor DuckDB sobre el lake, constructor de filtros parametrizados, exportador. |
 | `secop/cli.py` | App Typer: `etl`, `query`, `historial`, `sql`, `info` (con `--base`). |
 
@@ -83,16 +85,35 @@ uv run secop etl backfill --start 2018 --end 2026 --target r2
 ### Incremental (lo ejecuta GitHub Actions cada semana)
 
 ```bash
-uv run secop etl incremental
+uv run secop etl incremental --max-minutos 90
 ```
 
 `ultima_actualizacion` es nula en ~38 % del origen y datos.gov.co recarga el dataset
 completo a diario, así que no sirve como watermark. El incremental baja una foto ligera
 del origen (`id_contrato`, `ultima_actualizacion`, `fecha_de_inicio_del_contrato`,
-~10 min), la compara con el índice de ids del lake (`state/id_index.parquet`) y
-descarga completos sólo los contratos nuevos, con versión más nueva, o que pasaron de
-`year=unknown` a un año real. Si el origen se recarga durante la foto, la corrida
-aborta sin escribir y se reintenta.
+~6 min en paralelo), la compara con el índice de ids del lake
+(`state/id_index.parquet`) y descarga completos sólo los contratos nuevos, con versión
+más nueva, o que pasaron de `year=unknown` a un año real. Si el origen se recarga
+durante la foto, la corrida aborta sin escribir con el código de salida 75 y el
+workflow la reintenta una vez a los 15 min (cualquier otro fallo no se reintenta).
+
+Con `--max-minutos` deja de descargar antes del límite (reserva 25 min para aplicar),
+escribe lo ya descargado, cierra estado y manifest y deja el resto como `pendientes`
+para la corrida siguiente. Los lotes descargados se acopian en disco y cada partición
+se reescribe una sola vez por corrida.
+
+### Revisión completa mensual (también en GitHub Actions)
+
+```bash
+uv run secop etl revisar --max-minutos 90
+```
+
+El origen también cambia datos sin actualizar `ultima_actualizacion` (en una muestra
+de dic-2026, el 18,6 % de las versiones reemplazadas). Una vez al mes la revisión baja
+el dataset completo por meses de la fecha de inicio (~85 min de descarga) y lo compara
+por contenido con el lake: esos cambios van al historial con motivo
+`cambio_sin_fecha`. Es reanudable: con el presupuesto el ciclo toma 2 o 3 corridas
+semanales y, si el mes ya está completo, no hace nada.
 
 ### Consultar por características
 
@@ -203,9 +224,9 @@ uv run secop sql "SELECT c.id_contrato, c.nit_entidad, i.fecha_cargue FROM contr
 
 Cuando un contrato cambia (llega una versión con otro contenido), el lake principal
 guarda la versión vigente y la anterior se conserva en
-`raw/contratos_historial/detectado=AAAA-MM-DD/data.parquet` con el motivo y la fecha de
-detección. Nunca se borra. Se consulta aparte, para que `secop query` no devuelva
-duplicados:
+`raw/contratos_historial/detectado=AAAA-MM-DD/` (un archivo nuevo por anexo; nunca se
+reescribe) con el motivo y la fecha de detección. Nunca se borra. Se consulta aparte,
+para que `secop query` no devuelva duplicados:
 
 ```bash
 uv run secop historial --nit-proveedor 830125075 -o historial_proveedor.xlsx
@@ -214,7 +235,23 @@ uv run secop historial --nit-entidad 900475780 -o historial_unp.xlsx
 
 Con `--base interadministrativos` se consulta el historial de los convenios. En
 `secop sql` las vistas se llaman `contratos_historial` e
-`interadministrativos_historial`.
+`interadministrativos_historial`; muestran cada versión una sola vez aunque un
+reintento la haya anexado dos veces.
+
+Motivos (`historial_motivo`): `version_reemplazada`, `fecha_completada`,
+`fecha_eliminada_en_origen` y `cambio_sin_fecha` (lo detectó la revisión mensual).
+
+Las versiones que sólo difieren por **formato del origen** (fecha que ganó la hora el
+mismo día, redondeo menor a 1, columnas ambientales rellenadas en bloque,
+`documentos_tipo` "No" → "No definido") no van al historial sino a un archivo aparte,
+`raw/contratos_historial_formato/` (vista `contratos_historial_formato` en
+`secop sql`, motivo `cambio_formato_origen`). No se borran. El historial que se
+acumuló antes de esta separación se migra una sola vez:
+
+```bash
+uv run secop etl separar-formato             # informe, sin escribir
+uv run secop etl separar-formato --aplicar   # respalda en backup/<fecha>/ y mueve
+```
 
 ### Estado del lake
 

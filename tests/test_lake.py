@@ -202,3 +202,113 @@ def test_canonicalize_keeps_python_booleans() -> None:
     out = lake._canonicalize_dtypes(df)
     assert out["es_pyme"].tolist()[:2] == [True, False]
     assert pd.isna(out["es_pyme"].iat[2])
+
+
+# --------------------------------------------------------------------------- #
+# changed / applied, archivo de formato y cambios sin nueva fecha              #
+# --------------------------------------------------------------------------- #
+def _keys_rows(store: LocalStore, prefix: str) -> pd.DataFrame:
+    keys = store.list_keys(prefix)
+    if not keys:
+        return pd.DataFrame()
+    return pd.concat(pd.read_parquet(io.BytesIO(store.get_bytes(k))) for k in keys)
+
+
+def test_merge_versions_reports_changed_and_applied() -> None:
+    existing = _frame(
+        [
+            ("A", "2026-01-01", "2025-01-01", 100.0),
+            ("B", "2026-01-01", "2025-01-01", 1.0),
+        ]
+    )
+    same = lake.merge_versions(existing, existing.iloc[[0]].copy())
+    assert (same.changed, same.applied) == (False, 0)
+
+    updated = lake.merge_versions(
+        existing,
+        _frame(
+            [
+                ("A", "2026-02-01", "2025-01-01", 200.0),  # versión nueva
+                ("N", "2026-01-01", "2025-02-01", 5.0),  # contrato nuevo
+            ]
+        ),
+    )
+    assert (updated.changed, updated.applied) == (True, 2)
+
+    # Llega una versión más vieja: va al historial, pero la partición no cambia.
+    older = lake.merge_versions(
+        existing, _frame([("A", "2025-01-01", "2025-01-01", 50.0)])
+    )
+    assert (older.changed, older.applied) == (False, 0)
+    assert older.superseded["valor_del_contrato"].tolist() == [50.0]
+
+
+def test_upsert_without_changes_does_not_rewrite(store: LocalStore) -> None:
+    rows = _frame([("A", "2026-01-01", "2025-01-01", 100.0)])
+    lake.write_new_partition(store, "year=2025", rows)
+    before = store.get_bytes(lake.data_key("year=2025"))
+    result = lake.upsert(store, "year=2025", rows.copy())
+    assert not result.changed
+    assert store.get_bytes(lake.data_key("year=2025")) == before
+
+
+def test_upsert_sends_format_only_versions_to_the_archive(store: LocalStore) -> None:
+    lake.write_new_partition(
+        store,
+        "year=2025",
+        _frame(
+            [
+                ("A", "2026-01-01", "2025-01-01", 100.0),
+                ("B", "2026-01-01", "2025-01-01", 100.0),
+            ]
+        ),
+    )
+    lake.upsert(
+        store,
+        "year=2025",
+        _frame(
+            [
+                ("A", "2026-01-01 10:57:09", "2025-01-01", 100.0),  # sólo la hora
+                ("B", "2026-01-01 10:57:09", "2025-01-01", 999.0),  # cambio real
+            ]
+        ),
+        detected_at=datetime(2026, 12, 7, tzinfo=UTC),
+    )
+    hist = _keys_rows(store, "raw/contratos_historial/")
+    fmt = _keys_rows(store, "raw/contratos_historial_formato/")
+    assert hist["id_contrato"].tolist() == ["B"]
+    assert hist["historial_motivo"].tolist() == ["version_reemplazada"]
+    assert fmt["id_contrato"].tolist() == ["A"]
+    assert fmt["historial_motivo"].tolist() == ["cambio_formato_origen"]
+
+
+def test_upsert_with_hidden_motivo_marks_changes_without_new_version(
+    store: LocalStore,
+) -> None:
+    from secop import history
+
+    lake.write_new_partition(
+        store,
+        "year=2025",
+        _frame(
+            [
+                ("A", "2026-01-01", "2025-01-01", 100.0),
+                ("B", "2026-01-01", "2025-01-01", 100.0),
+            ]
+        ),
+    )
+    lake.upsert(
+        store,
+        "year=2025",
+        _frame(
+            [
+                ("A", "2026-01-01", "2025-01-01", 999.0),  # misma fecha de versión
+                ("B", "2026-03-01", "2025-01-01", 999.0),  # versión nueva
+            ]
+        ),
+        hidden_motivo=history.MOTIVO_SIN_FECHA,
+    )
+    hist = _keys_rows(store, "raw/contratos_historial/").set_index("id_contrato")
+    assert hist.loc["A", "historial_motivo"] == "cambio_sin_fecha"
+    assert hist.loc["B", "historial_motivo"] == "version_reemplazada"
+    assert hist.loc["A", "valor_del_contrato"] == 100.0

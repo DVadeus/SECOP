@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -158,3 +161,79 @@ def test_fetch_all_checked_uses_base_url_and_detects_reload() -> None:
         extract.fetch_all_checked(
             session=reloaded, page_size=10, base=INTERADMINISTRATIVOS
         )  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------- #
+# Descargas en paralelo                                                       #
+# --------------------------------------------------------------------------- #
+class _FakeServer:
+    """Responde count(*), páginas por $offset, ``in (...)`` y metadatos.
+
+    Registra qué sesión usó cada hilo (deben ser una por hilo).
+    """
+
+    def __init__(self, rows: list[dict[str, Any]], versions: tuple[int, ...] = (1, 1)):
+        self.rows = rows
+        self._versions = iter(versions)
+        self._lock = threading.Lock()
+        self.sessions_by_thread: dict[int, set[int]] = {}
+        self.threads: set[int] = set()
+
+    def __call__(self, url: str, params: dict[str, Any], session: Any) -> _FakeResponse:
+        with self._lock:
+            ident = threading.get_ident()
+            self.sessions_by_thread.setdefault(ident, set()).add(id(session))
+        if "/api/views/" in url:
+            return _FakeResponse({"rowsUpdatedAt": next(self._versions)})  # type: ignore[arg-type]
+        if str(params.get("$select", "")).startswith("count("):
+            return _FakeResponse([{"n": str(len(self.rows))}])
+        with self._lock:
+            self.threads.add(threading.get_ident())
+        time.sleep(0.02)  # para que los hilos se solapen
+        where = str(params["$where"])
+        if where.startswith("id_contrato in"):
+            wanted = re.findall(r"'([^']*)'", where)
+            return _FakeResponse([r for r in self.rows if r["id_contrato"] in wanted])
+        offset, limit = int(params["$offset"]), int(params["$limit"])
+        return _FakeResponse(self.rows[offset : offset + limit])
+
+
+def _rows(n: int) -> list[dict[str, Any]]:
+    return [{"id_contrato": f"C{i:03d}"} for i in range(n)]
+
+
+def test_fetch_pages_parallel_keeps_order_with_one_session_per_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _FakeServer(_rows(10))
+    monkeypatch.setattr(extract, "_request_with_retry", server)
+    pages = extract.fetch_pages_parallel("1=1", page_size=3, workers=4)
+    assert [len(p) for p in pages] == [3, 3, 3, 1]
+    assert [r for p in pages for r in p] == server.rows
+    assert len(server.threads) > 1  # de verdad en paralelo
+    assert all(len(s) == 1 for s in server.sessions_by_thread.values())
+
+
+def test_fetch_by_ids_in_parallel_keeps_the_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _FakeServer(_rows(10))
+    monkeypatch.setattr(extract, "_request_with_retry", server)
+    # Lotes de 2: [7, 9] [1, 3] [0, 5] [2]. Se conserva el orden entre lotes.
+    ids = [f"C{i:03d}" for i in (7, 9, 1, 3, 0, 5, 2)]
+    rows = extract.fetch_by_ids(ids, batch_size=2, workers=4)
+    assert [r["id_contrato"] for r in rows] == ids
+    assert len(server.threads) > 1
+
+
+def test_fetch_where_checked_detects_reload_in_parallel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ok = _FakeServer(_rows(5), versions=(3, 3))
+    monkeypatch.setattr(extract, "_request_with_retry", ok)
+    assert len(extract.fetch_where_checked("x > 1", page_size=2)) == 5
+
+    reloaded = _FakeServer(_rows(5), versions=(3, 4))
+    monkeypatch.setattr(extract, "_request_with_retry", reloaded)
+    with pytest.raises(extract.SourceReloadedError):
+        extract.fetch_where_checked("x > 1", page_size=2)

@@ -68,6 +68,9 @@ class RunResult:
     #: Ids que quedaron sin descargar por el presupuesto de tiempo (los toma la
     #: corrida siguiente: el diff los vuelve a encontrar).
     pending: int = 0
+    #: Ids "actualizados" sólo por la hora del mismo día (posible cambio de
+    #: formato del origen; ver ``diff.same_day_updates``).
+    same_day_updates: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -126,6 +129,7 @@ def _write_manifest(store: ObjectStore, state: PipelineState, base: Base) -> Non
         "row_counts": state.row_counts,
         "total_rows": sum(state.row_counts.values()),
         "pendientes": state.pendientes,
+        "actualizaciones_mismo_dia": state.actualizaciones_mismo_dia,
     }
     payload = json.dumps(manifest, indent=2, ensure_ascii=False)
     store.put_bytes(base.manifest_key, payload.encode("utf-8"))
@@ -170,6 +174,7 @@ def _finish(
         state.ultima_actualizacion = top.isoformat()
     state.schema_version = SCHEMA_VERSION
     state.pendientes = result.pending
+    state.actualizaciones_mismo_dia = result.same_day_updates
     save_state(store, state, base)
     _write_manifest(store, state, base)
     store.delete(base.run_marker_key)
@@ -410,6 +415,7 @@ def incremental(
 
     snapshot = fetch_snapshot(diff.snapshot_columns(base), base=base)
     to_fetch = diff.ids_to_fetch(snapshot, idx, base)
+    result.same_day_updates = diff.same_day_updates(snapshot, idx, base)
     del snapshot
     # Se descarga todo lo que permita el presupuesto, acopiado en disco, y se
     # aplica al final: cada partición se reescribe una vez, no una por lote.

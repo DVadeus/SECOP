@@ -33,6 +33,9 @@ class PipelineState:
     schema_version: str | None = None
     #: Ids que la última corrida dejó sin descargar por su presupuesto de tiempo.
     pendientes: int = 0
+    #: Ids que la última corrida vio "actualizados" sólo por la hora del mismo día
+    #: (muchos = posible cambio de formato del origen).
+    actualizaciones_mismo_dia: int = 0
 
     @property
     def watermark(self) -> datetime | None:

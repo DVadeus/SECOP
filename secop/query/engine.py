@@ -31,8 +31,10 @@ class QueryEngine:
     Vistas: ``contratos`` e ``interadministrativos`` (cada una lee sólo su
     archivo de las carpetas ``year=*``), ``contratos_todos`` (ambas bases unidas,
     ver ``secop.query.combined``) y, si hay versiones reemplazadas,
-    ``contratos_historial`` e ``interadministrativos_historial``. Una vista sólo
-    existe si hay archivos (ver ``has_view``).
+    ``contratos_historial`` e ``interadministrativos_historial``, más
+    ``*_historial_formato`` (versiones que sólo difieren por formato del origen,
+    ver ``secop.noise``). Una vista sólo existe si hay archivos (ver
+    ``has_view``).
 
     Úsese como context manager::
 
@@ -48,14 +50,13 @@ class QueryEngine:
     ) -> None:
         self._con = connection
         self.globs = dict(globs)
+        #: Vista de historial -> glob (incluye ``*_historial_formato``).
         self.history_globs = dict(history_globs or {})
         self.views: set[str] = set()
         for base_name, glob in self.globs.items():
             self._create_view_if_files(BASES[base_name].name, glob)
-        for base_name, glob in self.history_globs.items():
-            self._create_view_if_files(
-                BASES[base_name].history_view, glob, dedup=history.DEDUP_KEY
-            )
+        for view_name, glob in self.history_globs.items():
+            self._create_view_if_files(view_name, glob, dedup=history.DEDUP_KEY)
         self._create_combined_view()
 
     def _columns(self, view: str) -> set[str]:
@@ -144,10 +145,11 @@ class QueryEngine:
             b.name: f"{root}/{b.lake_prefix}/year=*/{b.data_file}"
             for b in BASES.values()
         }
-        hist = {
-            b.name: f"{root}/{b.history_prefix}/{history.history_glob_suffix(b)}"
-            for b in BASES.values()
-        }
+        hist: dict[str, str] = {}
+        for b in BASES.values():
+            suffix = history.history_glob_suffix(b)
+            hist[b.history_view] = f"{root}/{b.history_prefix}/{suffix}"
+            hist[b.format_history_view] = f"{root}/{b.format_history_prefix}/{suffix}"
         return globs, hist
 
     @staticmethod
@@ -172,10 +174,11 @@ class QueryEngine:
             b.name: f"{root(b.lake_prefix)}/**/year=*/{b.data_file}"
             for b in BASES.values()
         }
-        hist = {
-            b.name: history_glob(b.history_prefix, history.history_glob_suffix(b))
-            for b in BASES.values()
-        }
+        hist: dict[str, str] = {}
+        for b in BASES.values():
+            suffix = history.history_glob_suffix(b)
+            hist[b.history_view] = history_glob(b.history_prefix, suffix)
+            hist[b.format_history_view] = history_glob(b.format_history_prefix, suffix)
         return globs, hist
 
     @staticmethod

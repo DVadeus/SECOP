@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 
 import pandas as pd
 
-from secop import history, schema
+from secop import history, noise, schema
 from secop.bases import CONTRATOS, Base, SchemaSpec
 from secop.storage.base import ObjectStore
 
@@ -275,6 +275,41 @@ def write_partition(
     return len(df)
 
 
+def _record_superseded(
+    store: ObjectStore,
+    partition: str,
+    result: MergeResult,
+    detected_at: datetime | None,
+    base: Base,
+) -> None:
+    """Versiones reemplazadas al historial; las de sólo formato, al archivo aparte.
+
+    En bases agrupadas la versión es el contrato completo (varias filas sin
+    pareja 1:1), así que todo va al historial.
+    """
+    superseded = result.superseded
+    if superseded.empty:
+        return
+    is_format = pd.Series(False, index=superseded.index)
+    if not base.grouped and base.key in superseded.columns:
+        winners = result.rows.drop_duplicates(base.key).set_index(base.key)
+        matched = winners.reindex(superseded[base.key]).reset_index()
+        is_format = noise.format_only(superseded, matched, base).set_axis(
+            superseded.index
+        )
+    common = {"partition": partition, "detected_at": detected_at, "base": base}
+    history.append(
+        store, superseded[~is_format], motivo=history.MOTIVO_VERSION, **common
+    )
+    history.append(
+        store,
+        superseded[is_format],
+        motivo=history.MOTIVO_FORMATO,
+        archive=True,
+        **common,
+    )
+
+
 def _apply_merge(
     store: ObjectStore,
     partition: str,
@@ -286,14 +321,7 @@ def _apply_merge(
     result = merge_versions(existing, incoming, base)
     # Historial ANTES que la partición: si la escritura de la partición falla,
     # la versión reemplazada ya está a salvo (y append es idempotente).
-    history.append(
-        store,
-        result.superseded,
-        partition=partition,
-        motivo=history.MOTIVO_VERSION,
-        detected_at=detected_at,
-        base=base,
-    )
+    _record_superseded(store, partition, result, detected_at, base)
     if result.changed:
         write_partition(store, partition, result.rows, base)
     else:

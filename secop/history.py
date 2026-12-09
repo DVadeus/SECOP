@@ -36,6 +36,9 @@ MOTIVO_FECHA_ELIMINADA = "fecha_eliminada_en_origen"
 #: La versión reemplazada sólo difería por formato del origen (``secop.noise``);
 #: va al archivo aparte ``Base.format_history_prefix``, no al historial.
 MOTIVO_FORMATO = "cambio_formato_origen"
+#: La revisión completa mensual encontró un cambio real que el origen hizo sin
+#: actualizar su columna de versión (``ultima_actualizacion`` igual).
+MOTIVO_SIN_FECHA = "cambio_sin_fecha"
 
 COL_MOTIVO = "historial_motivo"
 COL_DETECTADO = "historial_detectado_utc"

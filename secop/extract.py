@@ -193,12 +193,29 @@ def fetch_all_checked(
 
     Lanza :class:`SourceReloadedError` si el origen se recargó mientras tanto.
     """
+    return fetch_where_checked("1=1", session=session, page_size=page_size, base=base)
+
+
+def fetch_where_checked(
+    where_clause: str,
+    *,
+    session: requests.Session | None = None,
+    page_size: int | None = None,
+    base: Base = CONTRATOS,
+) -> list[dict[str, Any]]:
+    """Filas completas que cumplen ``where_clause``, con páginas consistentes.
+
+    Sin ``session`` pide las páginas en paralelo. Lanza
+    :class:`SourceReloadedError` si el origen se recargó mientras tanto.
+    """
     before = source_version(session, base)
     if session is None:
-        pages = fetch_pages_parallel("1=1", page_size=page_size, base=base)
+        pages = fetch_pages_parallel(where_clause, page_size=page_size, base=base)
         records = [r for page in pages for r in page]
     else:
-        records = fetch_data("1=1", session=session, page_size=page_size, base=base)
+        records = fetch_data(
+            where_clause, session=session, page_size=page_size, base=base
+        )
     _ensure_not_reloaded(before, source_version(session, base))
     logger.info("Descargadas %d filas de %s", len(records), base.name)
     return records

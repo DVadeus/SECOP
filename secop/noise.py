@@ -32,7 +32,7 @@ def _comparable_columns(old: pd.DataFrame, new: pd.DataFrame) -> list[str]:
     ]
 
 
-def _equal(a: pd.Series, b: pd.Series) -> pd.Series:
+def equal(a: pd.Series, b: pd.Series) -> pd.Series:
     """Igualdad nula-segura entre series que pueden venir con dtypes distintos."""
     both_na = a.isna() & b.isna()
     if pd.api.types.is_datetime64_any_dtype(a) and pd.api.types.is_datetime64_any_dtype(
@@ -70,5 +70,5 @@ def format_only(old: pd.DataFrame, new: pd.DataFrame, base: Base) -> pd.Series:
     ok = pd.Series(True, index=o.index)
     for col in _comparable_columns(o, n):
         a, b = o[col], n[col]
-        ok &= _equal(a, b) | _tolerated(col, a, b, base)
+        ok &= equal(a, b) | _tolerated(col, a, b, base)
     return ok

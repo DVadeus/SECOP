@@ -249,7 +249,7 @@ def test_crashed_run_rebuilds_index_and_avoids_duplicates(
     def crash(*_args: object) -> None:
         raise RuntimeError("caída")
 
-    monkeypatch.setattr(pipeline, "_finish", crash)
+    monkeypatch.setattr(pipeline, "finish_run", crash)
     with pytest.raises(RuntimeError):
         pipeline.incremental(store)  # escribe X en unknown, no guarda índice
     assert store.exists(RUN_MARKER_KEY)

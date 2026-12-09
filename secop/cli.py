@@ -5,6 +5,8 @@ Comandos:
 * ``secop etl backfill``     — carga histórica (local, reanudable)
 * ``secop etl incremental``  — actualización incremental (la usa GitHub Actions)
 * ``secop etl reparar``      — corrige datos escritos por versiones anteriores
+* ``secop etl revisar``      — revisión completa mensual (cambios sin nueva fecha)
+* ``secop etl separar-formato`` — migración única del ruido de formato del historial
 * ``secop query``            — consulta el lake por filtros y exporta a Excel/CSV
 * ``secop sql``              — SQL DuckDB crudo sobre las vistas de todas las bases
 * ``secop historial``        — versiones reemplazadas de contratos, por NIT
@@ -194,6 +196,47 @@ def etl_reparar(
     if report.backup_prefix:
         console.print(f"Respaldo en: {report.backup_prefix}/")
     _print_run_result(report.result)
+
+
+@etl_app.command("revisar")
+def etl_revisar(
+    target: Annotated[str, typer.Option(help="Destino: 'r2' o 'local'.")] = "r2",
+    max_minutos: Annotated[
+        float | None,
+        typer.Option(
+            help="Presupuesto de tiempo: se detiene antes del límite, termina "
+            "limpia y la próxima corrida continúa donde quedó."
+        ),
+    ] = None,
+) -> None:
+    """Revisión completa mensual de contratos: detecta cambios sin nueva fecha.
+
+    Baja el dataset completo por meses y lo compara por contenido con el lake.
+    Los cambios que el origen hizo sin actualizar ultima_actualizacion van al
+    historial (motivo cambio_sin_fecha). Si la revisión del mes ya terminó, no
+    hace nada. No borra nada.
+    """
+    from secop.review import review
+
+    with _retryable():
+        report = review(_store(target), max_minutes=max_minutos)
+    if report.already_complete:
+        console.print("La revisión de este mes ya está completa; nada que hacer.")
+        return
+    _print_run_result(report.result)
+    console.print(
+        f"Ciclo {report.cycle}: [bold]{report.done_units}/{report.total_units}[/bold] "
+        f"unidades revisadas ({len(report.reviewed)} en esta corrida)"
+    )
+    if report.reloaded:
+        console.print(
+            "[yellow]El origen se recargó durante: "
+            f"{', '.join(report.reloaded)} (quedan para la próxima corrida).[/yellow]"
+        )
+    if not report.complete:
+        console.print(
+            "[yellow]Revisión incompleta: continúa en la próxima corrida.[/yellow]"
+        )
 
 
 @etl_app.command("separar-formato")

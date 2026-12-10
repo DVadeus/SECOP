@@ -252,7 +252,7 @@ def test_upsert_without_changes_does_not_rewrite(store: LocalStore) -> None:
     assert store.get_bytes(lake.data_key("year=2025")) == before
 
 
-def test_upsert_sends_format_only_versions_to_the_archive(store: LocalStore) -> None:
+def test_upsert_discards_format_only_versions(store: LocalStore) -> None:
     lake.write_new_partition(
         store,
         "year=2025",
@@ -263,7 +263,7 @@ def test_upsert_sends_format_only_versions_to_the_archive(store: LocalStore) -> 
             ]
         ),
     )
-    lake.upsert(
+    result = lake.upsert(
         store,
         "year=2025",
         _frame(
@@ -274,12 +274,15 @@ def test_upsert_sends_format_only_versions_to_the_archive(store: LocalStore) -> 
         ),
         detected_at=datetime(2026, 12, 7, tzinfo=UTC),
     )
-    hist = _keys_rows(store, "raw/contratos_historial/")
-    fmt = _keys_rows(store, "raw/contratos_historial_formato/")
-    assert hist["id_contrato"].tolist() == ["B"]
+    assert result.format_discarded == 1
+    hist = _keys_rows(store, "raw/")
+    hist = hist[hist["historial_motivo"].notna()]
+    assert hist["id_contrato"].tolist() == ["B"]  # A no se guarda en ninguna parte
     assert hist["historial_motivo"].tolist() == ["version_reemplazada"]
-    assert fmt["id_contrato"].tolist() == ["A"]
-    assert fmt["historial_motivo"].tolist() == ["cambio_formato_origen"]
+    # La partición queda con la versión nueva de ambos (el formato del origen).
+    current = lake.read_partition(store, "year=2025")
+    assert current is not None
+    assert current["ultima_actualizacion"].astype(str).str.endswith("10:57:09").all()
 
 
 def test_upsert_with_hidden_motivo_marks_changes_without_new_version(

@@ -137,6 +137,25 @@ def test_review_records_hidden_changes_and_completes_the_cycle(
     assert review.review(store, now=_JAN).cycle == "2027-01"
 
 
+def test_review_discards_format_only_versions(
+    store: LocalStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _setup(store, monkeypatch)
+    # B sólo cambió la hora del mismo día: formato del origen, no se guarda.
+    source.by_unit["2024-03"][1] = _rec(
+        "B", "2024-03-09T00:00:00", "2024-04-02T10:57:09"
+    )
+
+    report = review.review(store, now=_DEC)
+
+    assert report.result.format_discarded == 1
+    assert _history(store)["id_contrato"].tolist() == ["A"]
+    current = lake.read_partition(store, "year=2024")
+    assert current is not None
+    ua = current.set_index("id_contrato")["ultima_actualizacion"].astype(str)
+    assert ua["B"].endswith("10:57:09")  # el lake queda con la versión del origen
+
+
 def test_review_with_budget_stops_clean_and_continues(
     store: LocalStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 Guía para trabajar en este repositorio y registro del análisis del código.
-Última revisión: 2026-12-10 (rama `fix/descartar-formato`).
+Última revisión: 2026-12-10 (rama `fix/clasificar-rapido`).
 
 ## Qué es
 
@@ -47,7 +47,7 @@ uv run secop sql "SELECT year, count(*) FROM contratos GROUP BY 1" [-o out.csv]
 uv run secop info [--source local]
 ```
 
-Estado: 161 tests pasan, ruff y basedpyright sin errores.
+Estado: 162 tests pasan, ruff y basedpyright sin errores.
 
 ## Arquitectura
 
@@ -77,7 +77,7 @@ Socrata ─► foto ligera (id, ua, fecha_inicio) ─► diff vs índice ─► 
 | `secop/review.py` | Revisión completa mensual: unidades `AAAA-MM` (2018 → año del ciclo) + `cola`, aplicadas por trimestre con `hidden_motivo=cambio_sin_fecha`; avance en `PipelineState.revision` (`ciclo`, `hechos`, `completa`); recarga del origen → reintento y si no, unidad pendiente. Sólo `snapshot_diff`. |
 | `secop/index.py` | Índice `state/id_index.parquet`: una fila por (id, partición) con su `ultima_actualizacion`. Reconstruible desde el lake (`build_from_lake`, ~30 s en R2). Da `row_counts` y el watermark informativo. |
 | `secop/diff.py` | DuckDB: qué ids bajar comparando la foto con el índice (no está en su partición destino; versión más nueva; origen borró la fecha y trae versión nueva). `same_day_updates`: cuántos sólo cambian la hora del mismo día (aviso > 100.000). |
-| `secop/pipeline.py` | `stage_batch` clasifica un lote y lo acopia; `apply_spool` aplica las reglas entre particiones con una escritura por partición (`_apply_batch` = ambos). `backfill()` (por año, reanudable, siempre fusiona), `incremental(max_minutes=)` (foto → diff → fetch por lotes de 50.000 ids hasta agotar el presupuesto → aplicar; `pending`), `repair()` (saca de `unknown` los ids que ya están con fecha, con respaldo). Bases `full_refresh`: `_full_refresh` (baja todo y fusiona por contenido; `backfill` ignora años). `begin_run`/`finish_run` gestionan la marca, índice, estado y manifest de cada base (`pendientes` sólo los escribe el incremental). `apply_spool` devuelve `Applied` (contratos y versiones de formato descartadas) y `record_result` lo suma al `RunResult`. `month_where`/`tail_where`. |
+| `secop/pipeline.py` | `stage_batch` clasifica un lote (con las filas del índice de sus ids, `_index_rows_of`) y lo acopia; `apply_spool` aplica las reglas entre particiones con una escritura por partición (`_apply_batch` = ambos). `backfill()` (por año, reanudable, siempre fusiona), `incremental(max_minutes=)` (foto → diff → fetch por lotes de 50.000 ids hasta agotar el presupuesto → aplicar; `pending`), `repair()` (saca de `unknown` los ids que ya están con fecha, con respaldo). Bases `full_refresh`: `_full_refresh` (baja todo y fusiona por contenido; `backfill` ignora años). `begin_run`/`finish_run` gestionan la marca, índice, estado y manifest de cada base (`pendientes` sólo los escribe el incremental). `apply_spool` devuelve `Applied` (contratos y versiones de formato descartadas) y `record_result` lo suma al `RunResult`. `month_where`/`tail_where`. |
 | `secop/state.py` | `PipelineState` en `state/contratos.json`. `ultima_actualizacion` es **informativo** (máximo del índice); la extracción no depende de él. También `pendientes`, `actualizaciones_mismo_dia` y `revision`. |
 | `secop/storage/` | Protocolo `ObjectStore` y `R2Store` (boto3) / `LocalStore` (escritura atómica). |
 | `secop/query/` | `QueryEngine`: una vista por base (`contratos`, `interadministrativos`, glob `year=*/<data_file>`), su `*_historial` (deduplicada), sólo si hay archivos (`has_view`/`require_view`); todas excluyen rutas con `/backup/`. `filters.build_query(spec, base)` / `build_history_query`: filtros con nombres de contratos traducidos con `column_map` (`UnsupportedFilterError` si no hay columna); `--nit-entidad` en interadministrativos vía `codigo_entidad` de contratos (sólo SECOP II); `plataforma`. `combined.py`: vista `contratos_todos` (ambas bases, sólo con `--base todas`/`sql`; `TODAS` como destino de filtros, `solo_interadministrativos`). Exportador por extensión. |
@@ -245,6 +245,19 @@ Aplicado en R2 el 2026-12-10, desde `main` tras integrar el PR #5:
    `raw/contratos_historial_formato/` (conteos verificados contra el respaldo).
 2. `secop etl incremental` (14 min, foto en 6 min): 24.592 contratos, 23.369
    versiones al historial, 0 pendientes; marca borrada, estado y manifest al día.
+3. Tras integrar el PR #6, primera `secop etl revisar --max-minutos 90`: se detuvo
+   limpia a los 69 min con 37 de 109 unidades (2018-01 → 2021-01), sin recargas.
+   699.723 filas; 310.191 contratos actualizados = 159.558 cambios sin fecha al
+   historial (13 archivos, 55 MB) + 150.633 versiones de sólo formato descartadas.
+   Los cambios sin fecha son de fondo: `entidad_centralizada` reclasificada (55 % de
+   las versiones), código UNSPSC (16 %), `nombre_entidad` (13 %), dirección de
+   ejecución (12 %), representante legal (~7 %).
+
+Lentitud hallada en esa revisión (rama `fix/clasificar-rapido`): 43 de los 69 min se
+fueron en `pipeline._classify`, que buscaba los 6,2 M ids del índice con `isin`; con
+texto de Arrow, pandas recorre en Python los valores buscados (70-90 s por unidad de
+la revisión y por lote del incremental, aun con 4 mil filas). `_index_rows_of` filtra
+el índice por las ids del lote: 0,4 s con el índice real y la misma clasificación.
 
 ## Costo de R2
 
@@ -256,14 +269,16 @@ respaldo completo del mismo día (2,31 GB). Quedó en **2,79 GB** (lake 2,24, hi
 0,47, estado 0,07) y sin respaldos. Desde entonces las versiones de sólo formato se
 descartan (rama `fix/descartar-formato`): sin eso, la primera revisión mensual habría
 archivado ~2,0 M más (~0,8 GB), porque 2.220.488 contratos sin `ultima_actualizacion`
-conservan en el lake las columnas ambientales vacías que el origen ya rellenó.
+conservan en el lake las columnas ambientales vacías que el origen ya rellenó. Tras la
+primera revisión parcial el bucket pesa 2,84 GB (historial 0,53); si el resto del
+ciclo cambia al mismo ritmo, sumará ~0,4 GB más.
 
 Antes de crear respaldos o archivos nuevos en R2, medir el bucket y preguntar.
 
 Pendientes / limitaciones conocidas:
 
-- Primera `secop etl revisar` en R2 (con el descarte integrado) y comprobar la
-  siguiente corrida de Actions.
+- Terminar el primer ciclo de revisión (faltan 72 unidades, desde 2021-02) en las
+  corridas de Actions y comprobar que terminan en verde.
 - Los cambios sin nueva `ultima_actualizacion` (o con ella nula) se detectan sólo en
   la revisión mensual, no en el incremental semanal.
 - `documentos_tipo` "No definido" (918.914 filas) queda NULL: la columna se tipa como

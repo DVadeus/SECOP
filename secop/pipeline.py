@@ -218,12 +218,28 @@ class _Batch:
     lost_date: pd.DataFrame
 
 
-def _classify(idx: pd.DataFrame, df: pd.DataFrame, base: Base) -> _Batch:
+def _index_rows_of(idx: pd.DataFrame, keys: pd.Series) -> pd.DataFrame:
+    """Filas del índice cuyas ids están en ``keys`` (las de un lote).
+
+    Se filtra el índice (millones de filas) por las ids del lote, y no al revés:
+    con texto de Arrow, ``Series.isin`` recorre en Python los valores buscados.
+    Buscar los 6,2 M ids del índice en cada lote tardaba 70-90 s (medido el
+    2026-12-10); así pyarrow recorre el índice en bloque y el costo es el del lote.
+    """
+    wanted = set(keys.dropna().astype(str))
+    return idx[idx[id_index.COL_ID].isin(wanted)]
+
+
+def _classify(known: pd.DataFrame, df: pd.DataFrame, base: Base) -> _Batch:
+    """Partición destino de cada fila del lote.
+
+    ``known`` son las filas del índice de las ids del lote (``_index_rows_of``).
+    """
     targets = lake.assign_partitions(df, base)
     unknown = targets == lake.UNKNOWN_PARTITION
     dated_ids = set(df.loc[~unknown, base.key].dropna().astype(str))
-    in_lake_dated = idx.loc[
-        idx[id_index.COL_PARTITION] != lake.UNKNOWN_PARTITION, id_index.COL_ID
+    in_lake_dated = known.loc[
+        known[id_index.COL_PARTITION] != lake.UNKNOWN_PARTITION, id_index.COL_ID
     ]
     # Versiones sin fecha de contratos que sí tienen fecha (en el lake o en el
     # mismo lote): no van a year=unknown, se guardan en el historial.
@@ -238,15 +254,16 @@ def _classify(idx: pd.DataFrame, df: pd.DataFrame, base: Base) -> _Batch:
 
 
 def _log_year_changes(
-    idx: pd.DataFrame, df: pd.DataFrame, targets: pd.Series, base: Base
+    known: pd.DataFrame, df: pd.DataFrame, targets: pd.Series, base: Base
 ) -> None:
     """Avisa de contratos que el origen pasó de un año real a otro (se conservan ambos).
 
     Sólo cuenta los cambios nuevos: el contrato llega a un año donde el lake aún
     no lo tiene, y ya lo tiene en otro año real. Actualizar la copia de un
-    contrato que ya estaba en dos años no es un cambio nuevo.
+    contrato que ya estaba en dos años no es un cambio nuevo. ``known`` son las
+    filas del índice de las ids del lote.
     """
-    dated = idx[idx[id_index.COL_PARTITION] != lake.UNKNOWN_PARTITION]
+    dated = known[known[id_index.COL_PARTITION] != lake.UNKNOWN_PARTITION]
     incoming = pd.DataFrame(
         {id_index.COL_ID: df[base.key].astype("string"), "target": targets}
     )
@@ -270,8 +287,9 @@ def stage_batch(spool: Spool, idx: pd.DataFrame, df: pd.DataFrame, base: Base) -
     """Clasifica un lote descargado y lo acopia por partición destino (sin escribir)."""
     if df.empty or base.key not in df.columns:
         return
-    batch = _classify(idx, df, base)
-    _log_year_changes(idx, batch.to_write, batch.targets, base)
+    known = _index_rows_of(idx, df[base.key])
+    batch = _classify(known, df, base)
+    _log_year_changes(known, batch.to_write, batch.targets, base)
     spool.add_lost_date(batch.lost_date)
     for partition, group in batch.to_write.groupby(batch.targets):
         spool.add(str(partition), group)

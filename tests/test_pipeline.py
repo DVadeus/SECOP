@@ -10,7 +10,9 @@ import pandas as pd
 import pytest
 
 from secop import index, lake, pipeline
+from secop.bases import CONTRATOS
 from secop.config import MANIFEST_KEY, RUN_MARKER_KEY, STATE_KEY
+from secop.spool import Spool
 from secop.storage.local import LocalStore
 from secop.transform import to_dataframe
 
@@ -329,6 +331,51 @@ def test_year_change_warning_reports_new_changes(
     assert len(warnings) == 1
     assert warnings[0].startswith("1 contratos") and "M" in warnings[0]
     assert _ids(store) == {"year=2025": ["M"], "year=2026": ["M"]}
+
+
+def test_stage_batch_filters_the_index_by_the_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clasificar un lote no busca todas las ids del índice (medido el 2026-12-10).
+
+    Con texto de Arrow, ``isin`` recorre en Python los valores buscados: buscar
+    los 6,2 M ids del índice costaba 70-90 s por lote. Ningún ``isin`` debe
+    recibir más valores que filas tiene el lote, y la clasificación no cambia.
+    """
+    ids = [f"OTRO-{i}" for i in range(5_000)] + ["D", "U"]
+    idx = pd.DataFrame(
+        {
+            index.COL_ID: pd.Series(ids, dtype="string"),
+            index.COL_PARTITION: pd.Series(
+                ["year=2024"] * (len(ids) - 1) + [lake.UNKNOWN_PARTITION],
+                dtype="string",
+            ),
+            index.COL_VERSION: pd.Series(pd.NaT, index=range(len(ids))),
+        }
+    )
+    df = to_dataframe(
+        [
+            _rec("D"),  # tiene fecha en el lake y el origen se la borró
+            _rec("U"),  # sigue sin fecha
+            _rec("N", "2025-02-01T00:00:00"),  # nuevo
+        ]
+    )
+    sizes: list[int] = []
+    real_isin = pd.Series.isin
+
+    def spy(self: pd.Series, values: Any) -> pd.Series:
+        sizes.append(len(values))
+        return real_isin(self, values)
+
+    monkeypatch.setattr(pd.Series, "isin", spy)
+    with Spool() as spool:
+        pipeline.stage_batch(spool, idx, df, CONTRATOS)
+        lost = spool.read_lost_date()["id_contrato"].tolist()
+        staged = {p: spool.read(p)["id_contrato"].tolist() for p in spool.partitions()}
+
+    assert sizes and max(sizes) <= len(df)
+    assert lost == ["D"]
+    assert staged == {lake.UNKNOWN_PARTITION: ["U"], "year=2025": ["N"]}
 
 
 # --------------------------------------------------------------------------- #

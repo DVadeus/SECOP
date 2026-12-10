@@ -1,0 +1,2 @@
+# Los scripts de shell se ejecutan en el runner Linux: siempre LF.
+*.sh text eol=lf

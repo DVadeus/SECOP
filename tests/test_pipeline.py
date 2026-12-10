@@ -249,7 +249,7 @@ def test_crashed_run_rebuilds_index_and_avoids_duplicates(
     def crash(*_args: object) -> None:
         raise RuntimeError("caída")
 
-    monkeypatch.setattr(pipeline, "_finish", crash)
+    monkeypatch.setattr(pipeline, "finish_run", crash)
     with pytest.raises(RuntimeError):
         pipeline.incremental(store)  # escribe X en unknown, no guarda índice
     assert store.exists(RUN_MARKER_KEY)
@@ -329,3 +329,90 @@ def test_year_change_warning_reports_new_changes(
     assert len(warnings) == 1
     assert warnings[0].startswith("1 contratos") and "M" in warnings[0]
     assert _ids(store) == {"year=2025": ["M"], "year=2026": ["M"]}
+
+
+# --------------------------------------------------------------------------- #
+# Presupuesto de tiempo y una escritura por partición                          #
+# --------------------------------------------------------------------------- #
+def test_budget_limits() -> None:
+    import time
+
+    from secop.budget import Budget
+
+    assert Budget(None).can_fetch_more()
+    assert Budget(90).can_fetch_more()
+    # Pasados 66 de 90 min, la reserva de 25 para aplicar ya no alcanza.
+    assert not Budget(90, started=time.monotonic() - 66 * 60).can_fetch_more()
+    assert not Budget(10).can_fetch_more()  # presupuesto menor que la reserva
+
+
+def test_incremental_with_exhausted_budget_finishes_clean_and_resumes(
+    store: LocalStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from secop.budget import Budget
+    from secop.state import load_state
+
+    _seed(store, "year=2024", [_rec("A", "2024-01-01T00:00:00", "2024-01-01T00:00:00")])
+    _fake_source(
+        monkeypatch,
+        [_rec("A", "2024-01-01T00:00:00", "2024-01-01T00:00:00")]
+        + [
+            _rec(f"N{i}", "2024-02-01T00:00:00", "2024-02-01T00:00:00")
+            for i in (1, 2, 3)
+        ],
+    )
+    monkeypatch.setattr(pipeline, "FETCH_CHUNK_IDS", 1)
+    answers = iter([True, False])
+    monkeypatch.setattr(Budget, "can_fetch_more", lambda _self: next(answers))
+
+    result = pipeline.incremental(store, max_minutes=90)
+
+    assert result.pending == 2
+    assert _ids(store)["year=2024"] == ["A", "N1"]
+    assert not store.exists(RUN_MARKER_KEY)  # terminó limpia
+    assert load_state(store).pendientes == 2
+    assert json.loads(store.get_bytes(MANIFEST_KEY))["pendientes"] == 2
+
+    monkeypatch.setattr(Budget, "can_fetch_more", lambda _self: True)
+    again = pipeline.incremental(store, max_minutes=90)
+    assert again.pending == 0
+    assert _ids(store)["year=2024"] == ["A", "N1", "N2", "N3"]
+    assert load_state(store).pendientes == 0
+
+
+class _SpyStore(LocalStore):
+    """LocalStore que cuenta las escrituras por clave."""
+
+    def __init__(self, root: object) -> None:
+        super().__init__(root)  # type: ignore[arg-type]
+        self.puts: dict[str, int] = {}
+
+    def put_bytes(self, key: str, data: bytes) -> None:
+        self.puts[key] = self.puts.get(key, 0) + 1
+        super().put_bytes(key, data)
+
+
+def test_incremental_rewrites_each_partition_once(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spy = _SpyStore(tmp_path)
+    _seed(spy, "year=2024", [_rec("A", "2024-01-01T00:00:00", "2024-01-01T00:00:00")])
+    _seed(spy, lake.UNKNOWN_PARTITION, [_rec("U")])
+    _fake_source(
+        monkeypatch,
+        [_rec("A", "2024-01-01T00:00:00", "2024-03-01T00:00:00", "2")]
+        + [
+            _rec(f"N{i}", "2024-02-01T00:00:00", "2024-02-01T00:00:00")
+            for i in range(4)
+        ]
+        + [_rec("U", "2024-05-01T00:00:00", "2024-05-01T00:00:00")],  # sale de unknown
+    )
+    monkeypatch.setattr(pipeline, "FETCH_CHUNK_IDS", 1)  # 6 lotes
+    spy.puts.clear()
+
+    pipeline.incremental(spy)
+
+    assert spy.puts[lake.data_key("year=2024")] == 1
+    assert spy.puts[lake.data_key(lake.UNKNOWN_PARTITION)] == 1
+    assert _ids(spy)["year=2024"] == ["A", "N0", "N1", "N2", "N3", "U"]
+    assert _ids(spy)[lake.UNKNOWN_PARTITION] == []

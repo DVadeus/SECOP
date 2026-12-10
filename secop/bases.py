@@ -78,6 +78,12 @@ class Base:
     recency_column: str = WATERMARK_COLUMN
     #: Columna con la plataforma SECOP_I/SECOP_II (``--plataforma``), si existe.
     platform_column: str | None = None
+    #: Columnas que el origen rellenó en bloque (vacío -> valor por defecto): ese
+    #: paso no es un cambio del contrato sino de formato (ver ``secop.noise``).
+    bulk_filled_columns: tuple[str, ...] = ()
+    #: Columnas cuyo valor el origen reetiquetó a uno que el tipado deja en nulo
+    #: (p.ej. "No" -> "No definido" en una booleana): también es formato.
+    relabeled_null_columns: tuple[str, ...] = ()
 
     @property
     def column_map(self) -> dict[str, str]:
@@ -96,6 +102,15 @@ class Base:
     def history_view(self) -> str:
         """Nombre de la vista de historial en DuckDB."""
         return f"{self.name}_historial"
+
+    @property
+    def format_history_prefix(self) -> str:
+        """Archivo aparte para versiones que sólo difieren por formato del origen."""
+        return f"{self.history_prefix}_formato"
+
+    @property
+    def format_history_view(self) -> str:
+        return f"{self.name}_historial_formato"
 
 
 #: Contratos SECOP II (``jbjy-vk9h``): la base original, sin cambios de rutas.
@@ -119,6 +134,18 @@ CONTRATOS = Base(
         categorical_columns=schema.CATEGORICAL_COLUMNS,
         url_struct_columns=schema.URL_STRUCT_COLUMNS,
     ),
+    # Medido entre el 26-oct y el 7-dic de 2026 (ver CLAUDE.md): el origen rellenó
+    # estas columnas ambientales de vacío a "No definido"/"No" en bloque, y
+    # reetiquetó documentos_tipo "No" -> "No definido" (queda nulo al tipar).
+    bulk_filled_columns=(
+        "criterios_de_sostenibilidad_ambiental",
+        "criterios_ambientales_en_la_evaluaci_n_de_las_ofertas",
+        "obligaciones_posconsumo",
+        "obligaciones_contractuales_o_poscontractuales_a_nivel_ambiental",
+        "requisitos_ambientales_en_las_especificaciones_t_cnicas",
+        "uso_de_etiquetado_ecol_gico",
+    ),
+    relabeled_null_columns=("documentos_tipo",),
 )
 
 #: Convenios interadministrativos SECOP I y II (``s484-c9k3``). Comparte las

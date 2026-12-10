@@ -5,6 +5,8 @@ Comandos:
 * ``secop etl backfill``     — carga histórica (local, reanudable)
 * ``secop etl incremental``  — actualización incremental (la usa GitHub Actions)
 * ``secop etl reparar``      — corrige datos escritos por versiones anteriores
+* ``secop etl revisar``      — revisión completa mensual (cambios sin nueva fecha)
+* ``secop etl separar-formato`` — migración única del ruido de formato del historial
 * ``secop query``            — consulta el lake por filtros y exporta a Excel/CSV
 * ``secop sql``              — SQL DuckDB crudo sobre las vistas de todas las bases
 * ``secop historial``        — versiones reemplazadas de contratos, por NIT
@@ -17,7 +19,8 @@ Los comandos de ETL y de consulta aceptan ``--base contratos|interadministrativo
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -57,6 +60,23 @@ def _store(target: str):
     from secop.storage import get_store
 
     return get_store(target)
+
+
+#: Código de salida cuando el origen se recargó durante la descarga (EX_TEMPFAIL
+#: de sysexits). El workflow reintenta sólo en ese caso.
+EXIT_SOURCE_RELOADED = 75
+
+
+@contextmanager
+def _retryable() -> Iterator[None]:
+    """Convierte ``SourceReloadedError`` en el código de salida 75."""
+    from secop.extract import SourceReloadedError
+
+    try:
+        yield
+    except SourceReloadedError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        raise typer.Exit(code=EXIT_SOURCE_RELOADED) from exc
 
 
 def _base(name: str):
@@ -107,14 +127,15 @@ def etl_backfill(
     from secop.pipeline import backfill
 
     chosen = _base(base)  # antes que el store: una base inválida no toca nada
-    result = backfill(
-        _store(target),
-        start_year=start,
-        end_year=end,
-        force=force,
-        only_year=year,
-        base=chosen,
-    )
+    with _retryable():
+        result = backfill(
+            _store(target),
+            start_year=start,
+            end_year=end,
+            force=force,
+            only_year=year,
+            base=chosen,
+        )
     _print_run_result(result)
 
 
@@ -124,12 +145,20 @@ def etl_incremental(
     base: Annotated[
         str, typer.Option(help="Base: 'contratos' o 'interadministrativos'.")
     ] = "contratos",
+    max_minutos: Annotated[
+        float | None,
+        typer.Option(
+            help="Presupuesto de tiempo: deja de descargar antes del límite, "
+            "termina limpia y deja el resto como pendientes para la próxima corrida."
+        ),
+    ] = None,
 ) -> None:
     """Compara el origen con el lake y descarga lo nuevo o cambiado. No borra nada."""
     from secop.pipeline import incremental
 
     chosen = _base(base)  # antes que el store: una base inválida no toca nada
-    result = incremental(_store(target), chosen)
+    with _retryable():
+        result = incremental(_store(target), chosen, max_minutes=max_minutos)
     _print_run_result(result)
 
 
@@ -169,6 +198,86 @@ def etl_reparar(
     _print_run_result(report.result)
 
 
+@etl_app.command("revisar")
+def etl_revisar(
+    target: Annotated[str, typer.Option(help="Destino: 'r2' o 'local'.")] = "r2",
+    max_minutos: Annotated[
+        float | None,
+        typer.Option(
+            help="Presupuesto de tiempo: se detiene antes del límite, termina "
+            "limpia y la próxima corrida continúa donde quedó."
+        ),
+    ] = None,
+) -> None:
+    """Revisión completa mensual de contratos: detecta cambios sin nueva fecha.
+
+    Baja el dataset completo por meses y lo compara por contenido con el lake.
+    Los cambios que el origen hizo sin actualizar ultima_actualizacion van al
+    historial (motivo cambio_sin_fecha). Si la revisión del mes ya terminó, no
+    hace nada. No borra nada.
+    """
+    from secop.review import review
+
+    with _retryable():
+        report = review(_store(target), max_minutes=max_minutos)
+    if report.already_complete:
+        console.print("La revisión de este mes ya está completa; nada que hacer.")
+        return
+    _print_run_result(report.result)
+    console.print(
+        f"Ciclo {report.cycle}: [bold]{report.done_units}/{report.total_units}[/bold] "
+        f"unidades revisadas ({len(report.reviewed)} en esta corrida)"
+    )
+    if report.reloaded:
+        console.print(
+            "[yellow]El origen se recargó durante: "
+            f"{', '.join(report.reloaded)} (quedan para la próxima corrida).[/yellow]"
+        )
+    if not report.complete:
+        console.print(
+            "[yellow]Revisión incompleta: continúa en la próxima corrida.[/yellow]"
+        )
+
+
+@etl_app.command("separar-formato")
+def etl_separar_formato(
+    aplicar: Annotated[
+        bool,
+        typer.Option(help="Mover las versiones (por defecto sólo se informa)."),
+    ] = False,
+    desde: Annotated[
+        str, typer.Option(help="Primer día de detección a revisar (AAAA-MM-DD).")
+    ] = "2026-10-26",
+    hasta: Annotated[
+        str | None, typer.Option(help="Último día de detección (por defecto, todos).")
+    ] = None,
+    target: Annotated[str, typer.Option(help="Destino: 'r2' o 'local'.")] = "r2",
+) -> None:
+    """Separa del historial de contratos las versiones que sólo difieren por formato.
+
+    Migración única por el cambio de formato del origen de oct-2026: las mueve,
+    sin borrarlas, a raw/contratos_historial_formato/ (motivo
+    cambio_formato_origen). Respalda antes los archivos de historial que toca.
+    """
+    from secop.separate import separate_format
+
+    report = separate_format(_store(target), apply=aplicar, since=desde, until=hasta)
+    table = Table(title="Versiones reemplazadas por día de detección")
+    for col in ("detectado", "revisadas", "sólo formato", "%"):
+        table.add_column(col, justify="right")
+    for day, (n, fmt) in sorted(report.by_day.items()):
+        table.add_row(day, f"{n:,}", f"{fmt:,}", f"{fmt / n * 100:.1f}" if n else "-")
+    console.print(table)
+    console.print(
+        f"Total: {report.candidates:,} revisadas, [bold]{report.format_only:,}[/bold] "
+        "de sólo formato"
+    )
+    if not report.applied:
+        console.print("[yellow]Sólo informe. Usa --aplicar para moverlas.[/yellow]")
+        return
+    console.print(f"Respaldo en: {report.backup_prefix}/")
+
+
 def _print_run_result(result: object) -> None:
     from secop.pipeline import RunResult
 
@@ -186,6 +295,11 @@ def _print_run_result(result: object) -> None:
         f"[bold]{result.contracts_written:,}[/bold]"
     )
     console.print(f"Watermark: [bold]{_watermark_text(result.new_watermark)}[/bold]")
+    if result.pending:
+        console.print(
+            f"[yellow]Presupuesto agotado: quedan {result.pending:,} ids para la "
+            "próxima corrida (la corrida terminó limpia).[/yellow]"
+        )
 
 
 def _watermark_text(value: str | None) -> str:

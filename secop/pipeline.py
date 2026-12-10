@@ -30,6 +30,7 @@ import pandas as pd
 from secop import diff, history, lake
 from secop import index as id_index
 from secop.bases import CONTRATOS, STRATEGY_FULL_REFRESH, Base
+from secop.budget import Budget
 from secop.extract import (
     fetch_all_checked,
     fetch_by_ids,
@@ -37,6 +38,7 @@ from secop.extract import (
     fetch_snapshot,
 )
 from secop.schema import SCHEMA_VERSION
+from secop.spool import Spool
 from secop.state import PipelineState, load_state, save_state
 from secop.storage.base import ObjectStore
 from secop.transform import to_dataframe
@@ -45,8 +47,8 @@ logger = logging.getLogger(__name__)
 
 _SOCRATA_TS = "%Y-%m-%dT%H:%M:%S"
 
-# Ids por lote aplicado al lake en el incremental: acota la memoria (filas
-# completas de ~80 columnas) a costa de reescribir particiones por lote.
+# Ids por lote descargado en el incremental: acota la memoria de cada descarga
+# (filas completas de ~95 columnas); los lotes se acopian en disco (secop.spool).
 FETCH_CHUNK_IDS = 50_000
 
 
@@ -63,6 +65,12 @@ class RunResult:
     partitions: dict[str, int] = field(default_factory=dict)
     new_watermark: str | None = None
     skipped: list[str] = field(default_factory=list)
+    #: Ids que quedaron sin descargar por el presupuesto de tiempo (los toma la
+    #: corrida siguiente: el diff los vuelve a encontrar).
+    pending: int = 0
+    #: Ids "actualizados" sólo por la hora del mismo día (posible cambio de
+    #: formato del origen; ver ``diff.same_day_updates``).
+    same_day_updates: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -84,28 +92,37 @@ def _fetch_frame(where_clause: str, base: Base) -> pd.DataFrame:
 
 def _fetch_year(year: int, base: Base) -> pd.DataFrame:
     """Descarga un año completo, mes a mes, y lo concatena."""
-    col = base.partition_date_column
     frames: list[pd.DataFrame] = []
-    for start, end in _month_windows(year):
-        where = f"{col} >= '{start}' AND {col} < '{end}'"
-        month_df = _fetch_frame(where, base)
+    for month in range(1, 13):
+        month_df = _fetch_frame(month_where(year, month, base), base)
         if not month_df.empty:
             frames.append(month_df)
-            logger.info("  %s..%s -> %d filas", start[:7], end[:7], len(month_df))
+            logger.info("  %04d-%02d -> %d filas", year, month, len(month_df))
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True)
 
 
-def _fetch_tail(start_year: int, end_year: int, base: Base) -> pd.DataFrame:
-    """Registros fuera del rango de años del bucle: fechas nulas, previas o futuras."""
+def tail_where(start_year: int, end_year: int, base: Base) -> str:
+    """``$where`` de lo que queda fuera de los años: fechas nulas, previas o futuras."""
     col = base.partition_date_column
-    where = (
+    return (
         f"{col} IS NULL "
         f"OR {col} < '{start_year:04d}-01-01T00:00:00' "
         f"OR {col} >= '{end_year + 1:04d}-01-01T00:00:00'"
     )
-    return _fetch_frame(where, base)
+
+
+def month_where(year: int, month: int, base: Base) -> str:
+    """``$where`` de los registros cuya fecha de partición cae en ese mes."""
+    start, end = _month_windows(year)[month - 1]
+    col = base.partition_date_column
+    return f"{col} >= '{start}' AND {col} < '{end}'"
+
+
+def _fetch_tail(start_year: int, end_year: int, base: Base) -> pd.DataFrame:
+    """Registros fuera del rango de años del bucle: fechas nulas, previas o futuras."""
+    return _fetch_frame(tail_where(start_year, end_year, base), base)
 
 
 # --------------------------------------------------------------------------- #
@@ -120,12 +137,14 @@ def _write_manifest(store: ObjectStore, state: PipelineState, base: Base) -> Non
         "watermark": state.ultima_actualizacion,
         "row_counts": state.row_counts,
         "total_rows": sum(state.row_counts.values()),
+        "pendientes": state.pendientes,
+        "actualizaciones_mismo_dia": state.actualizaciones_mismo_dia,
     }
     payload = json.dumps(manifest, indent=2, ensure_ascii=False)
     store.put_bytes(base.manifest_key, payload.encode("utf-8"))
 
 
-def _begin(store: ObjectStore, mode: str, base: Base) -> pd.DataFrame:
+def begin_run(store: ObjectStore, mode: str, base: Base) -> pd.DataFrame:
     """Marca la corrida como en curso y devuelve un índice fiable.
 
     Si la marca ya existía, la corrida anterior se cayó tras escribir alguna
@@ -148,7 +167,7 @@ def _mark_running(store: ObjectStore, mode: str, base: Base) -> None:
     store.put_bytes(base.run_marker_key, json.dumps(marker).encode("utf-8"))
 
 
-def _finish(
+def finish_run(
     store: ObjectStore, idx: pd.DataFrame, result: RunResult, base: Base
 ) -> None:
     """Persiste índice, estado y manifest. Va al final: sólo tras escribir todo."""
@@ -163,6 +182,11 @@ def _finish(
     elif (top := id_index.max_watermark(idx)) is not None:
         state.ultima_actualizacion = top.isoformat()
     state.schema_version = SCHEMA_VERSION
+    if result.mode == "incremental":
+        # Sólo el incremental mide pendientes del diff; las demás corridas
+        # (backfill, revisión) no los cambian.
+        state.pendientes = result.pending
+        state.actualizaciones_mismo_dia = result.same_day_updates
     save_state(store, state, base)
     _write_manifest(store, state, base)
     store.delete(base.run_marker_key)
@@ -230,6 +254,18 @@ def _log_year_changes(
         )
 
 
+def stage_batch(spool: Spool, idx: pd.DataFrame, df: pd.DataFrame, base: Base) -> None:
+    """Clasifica un lote descargado y lo acopia por partición destino (sin escribir)."""
+    if df.empty or base.key not in df.columns:
+        return
+    batch = _classify(idx, df, base)
+    _log_year_changes(idx, batch.to_write, batch.targets, base)
+    spool.add_lost_date(batch.lost_date)
+    for partition, group in batch.to_write.groupby(batch.targets):
+        spool.add(str(partition), group)
+    spool.dated_ids |= batch.dated_ids
+
+
 def _apply_batch(
     store: ObjectStore,
     idx: pd.DataFrame,
@@ -241,33 +277,53 @@ def _apply_batch(
 
     Devuelve (índice, filas totales por partición reescrita, contratos aplicados).
     """
+    with Spool() as spool:
+        stage_batch(spool, idx, df, base)
+        return apply_spool(store, idx, spool, detected_at, base)
+
+
+def apply_spool(
+    store: ObjectStore,
+    idx: pd.DataFrame,
+    spool: Spool,
+    detected_at: datetime,
+    base: Base,
+    hidden_motivo: str | None = None,
+) -> tuple[pd.DataFrame, dict[str, int], int]:
+    """Aplica lo acopiado con las reglas entre particiones: una escritura por partición.
+
+    Devuelve (índice, filas totales por partición reescrita, contratos aplicados).
+    ``hidden_motivo`` lo usa la revisión completa (ver ``lake._record_superseded``).
+    """
     written: dict[str, int] = {}
-    if df.empty or base.key not in df.columns:
-        return idx, written, 0
-    batch = _classify(idx, df, base)
     applied = 0
-    _log_year_changes(idx, batch.to_write, batch.targets, base)
-    if not batch.lost_date.empty:
+    lost_date = spool.read_lost_date()
+    if not lost_date.empty:
         history.append(
             store,
-            batch.lost_date,
+            lost_date,
             partition=lake.UNKNOWN_PARTITION,
             motivo=history.MOTIVO_FECHA_ELIMINADA,
             detected_at=detected_at,
             base=base,
         )
-    for partition, group in batch.to_write.groupby(batch.targets):
+    for partition in spool.partitions():
         merged = lake.upsert(
-            store, str(partition), group, detected_at=detected_at, base=base
+            store,
+            partition,
+            spool.read(partition),
+            detected_at=detected_at,
+            base=base,
+            hidden_motivo=hidden_motivo,
         )
-        idx = id_index.replace_partition(idx, str(partition), merged.rows, base)
+        idx = id_index.replace_partition(idx, partition, merged.rows, base)
         applied += merged.applied
         if merged.changed:
-            written[str(partition)] = len(merged.rows)
+            written[partition] = len(merged.rows)
     # Después de escribir las versiones con fecha: sacar sus copias de unknown.
     # El índice (fiable gracias a la marca de corrida) evita leer year=unknown
     # cuando ningún id del lote está ahí.
-    in_unknown = batch.dated_ids & set(
+    in_unknown = spool.dated_ids & set(
         idx.loc[idx[id_index.COL_PARTITION] == lake.UNKNOWN_PARTITION, id_index.COL_ID]
     )
     if not in_unknown:
@@ -286,7 +342,7 @@ def _apply_batch(
     return idx, written, applied
 
 
-def _record(result: RunResult, written: dict[str, int], applied: int = 0) -> None:
+def record_result(result: RunResult, written: dict[str, int], applied: int = 0) -> None:
     # Una partición reescrita en varios lotes queda con su tamaño final.
     result.partitions.update(written)
     result.contracts_written += applied
@@ -317,7 +373,7 @@ def backfill(
     years = (
         [only_year] if only_year is not None else list(range(start_year, end_year + 1))
     )
-    idx = _begin(store, "backfill", base)
+    idx = begin_run(store, "backfill", base)
     run_at = datetime.now(UTC)
 
     for year in years:
@@ -334,7 +390,7 @@ def backfill(
             continue
 
         idx, written, applied = _apply_batch(store, idx, year_df, run_at, base)
-        _record(result, written, applied)
+        record_result(result, written, applied)
 
     if only_year is None:
         logger.info(
@@ -342,9 +398,9 @@ def backfill(
         )
         tail_df = _fetch_tail(start_year, end_year, base)
         idx, written, applied = _apply_batch(store, idx, tail_df, run_at, base)
-        _record(result, written, applied)
+        record_result(result, written, applied)
 
-    _finish(store, idx, result, base)
+    finish_run(store, idx, result, base)
     return result
 
 
@@ -355,7 +411,9 @@ def _chunks(items: list[str], size: int) -> list[list[str]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
-def incremental(store: ObjectStore, base: Base = CONTRATOS) -> RunResult:
+def incremental(
+    store: ObjectStore, base: Base = CONTRATOS, *, max_minutes: float | None = None
+) -> RunResult:
     """Pone el lake al día con el origen sin borrar nada.
 
     Baja la foto ligera del origen, la compara con el índice (``secop.diff``)
@@ -363,22 +421,36 @@ def incremental(store: ObjectStore, base: Base = CONTRATOS) -> RunResult:
     partición: contratos nuevos aunque no tengan ``ultima_actualizacion``,
     ``unknown`` que ya tienen fecha, cambios de año y versiones más nuevas.
     Una base ``full_refresh`` se baja completa y se fusiona por contenido.
+
+    Con ``max_minutes`` deja de descargar antes del límite y termina limpia; lo
+    que falta queda en ``result.pending`` y lo encuentra la corrida siguiente.
     """
     if base.strategy == STRATEGY_FULL_REFRESH:
         return _full_refresh(store, base, mode="incremental")
+    budget = Budget(max_minutes)
     result = RunResult(mode="incremental")
-    idx = _begin(store, "incremental", base)
+    idx = begin_run(store, "incremental", base)
     run_at = datetime.now(UTC)
 
     snapshot = fetch_snapshot(diff.snapshot_columns(base), base=base)
     to_fetch = diff.ids_to_fetch(snapshot, idx, base)
+    result.same_day_updates = diff.same_day_updates(snapshot, idx, base)
     del snapshot
-    for chunk in _chunks(to_fetch, FETCH_CHUNK_IDS):
-        df = to_dataframe(fetch_by_ids(chunk, base=base), base)
-        idx, written, applied = _apply_batch(store, idx, df, run_at, base)
-        _record(result, written, applied)
+    # Se descarga todo lo que permita el presupuesto, acopiado en disco, y se
+    # aplica al final: cada partición se reescribe una vez, no una por lote.
+    with Spool() as spool:
+        for n, chunk in enumerate(_chunks(to_fetch, FETCH_CHUNK_IDS)):
+            if not budget.can_fetch_more():
+                result.pending = len(to_fetch) - n * FETCH_CHUNK_IDS
+                budget.log_stop(result.pending)
+                break
+            stage_batch(
+                spool, idx, to_dataframe(fetch_by_ids(chunk, base=base), base), base
+            )
+        idx, written, applied = apply_spool(store, idx, spool, run_at, base)
+        record_result(result, written, applied)
 
-    _finish(store, idx, result, base)
+    finish_run(store, idx, result, base)
     return result
 
 
@@ -389,12 +461,12 @@ def _full_refresh(store: ObjectStore, base: Base, mode: str) -> RunResult:
     qué contratos cambiaron, y las particiones sin cambios no se reescriben.
     """
     result = RunResult(mode=mode)
-    idx = _begin(store, mode, base)
+    idx = begin_run(store, mode, base)
     run_at = datetime.now(UTC)
     df = to_dataframe(fetch_all_checked(base=base), base)
     idx, written, applied = _apply_batch(store, idx, df, run_at, base)
-    _record(result, written, applied)
-    _finish(store, idx, result, base)
+    record_result(result, written, applied)
+    finish_run(store, idx, result, base)
     return result
 
 
@@ -468,6 +540,6 @@ def repair(
     )
     if remaining is not None:
         idx = id_index.replace_partition(idx, lake.UNKNOWN_PARTITION, remaining, base)
-        _record(report.result, {lake.UNKNOWN_PARTITION: len(remaining)})
-    _finish(store, idx, report.result, base)
+        record_result(report.result, {lake.UNKNOWN_PARTITION: len(remaining)})
+    finish_run(store, idx, report.result, base)
     return report

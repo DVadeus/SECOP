@@ -109,3 +109,46 @@ def ids_to_fetch(
         len(ids),
     )
     return ids
+
+
+#: Por encima de esto, "versión más nueva del mismo día" se trata como posible
+#: cambio de formato del origen y se avisa (no cambia qué se descarga).
+MASS_SAME_DAY_THRESHOLD = 100_000
+
+# Ids en su partición cuya versión del origen es "más nueva" pero del mismo día:
+# así se vio el cambio de formato de oct-2026 (00:00:00 -> fecha y hora).
+_SAME_DAY_SQL = f"""
+SELECT count(*)
+FROM snap s
+JOIN idx i ON s.{COL_ID} = i.{COL_ID} AND s.target = i.{COL_PARTITION}
+WHERE s.ua > i.{COL_VERSION}
+  AND CAST(s.ua AS DATE) = CAST(i.{COL_VERSION} AS DATE)
+"""
+
+
+def same_day_updates(
+    snapshot: pd.DataFrame, idx: pd.DataFrame, base: Base = CONTRATOS
+) -> int:
+    """Cuántas "actualizaciones" sólo cambian la hora dentro del mismo día.
+
+    Si son masivas (``MASS_SAME_DAY_THRESHOLD``) se avisa: suele ser un cambio
+    de formato del origen. Se descargan igual (corrección > rendimiento); el
+    historial manda esas versiones al archivo de formato (``secop.noise``).
+    """
+    snap = _prepare_snapshot(snapshot, base)
+    con = duckdb.connect(database=":memory:")
+    try:
+        con.register("snap", snap)
+        con.register("idx", idx)
+        row = con.execute(_SAME_DAY_SQL).fetchone()
+    finally:
+        con.close()
+    count = int(row[0]) if row else 0
+    if count > MASS_SAME_DAY_THRESHOLD:
+        logger.warning(
+            "%d contratos parecen actualizados sólo porque cambió la hora del mismo "
+            "día: posible cambio de formato del origen (se descargan igual; el "
+            "historial los separa como cambio de formato)",
+            count,
+        )
+    return count

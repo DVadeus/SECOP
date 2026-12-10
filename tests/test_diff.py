@@ -79,3 +79,24 @@ def test_source_dropping_the_date_is_fetched_only_with_newer_version() -> None:
 def test_missing_snapshot_column_counts_as_null() -> None:
     snap = pd.DataFrame({"id_contrato": ["N"]})
     assert diff.ids_to_fetch(snap, index.empty()) == ["N"]
+
+
+def test_same_day_updates_counts_only_time_changes_within_the_day() -> None:
+    snap = _snapshot(
+        [
+            ("A", "2024-01-01T10:57:09.589", "2024-01-01T00:00:00.000"),  # hora
+            ("B", "2024-01-02T00:00:00.000", "2024-01-01T00:00:00.000"),  # otro día
+            ("C", "2024-01-01T00:00:00.000", "2024-01-01T00:00:00.000"),  # igual
+            ("N", "2024-01-01T10:00:00.000", "2024-01-01T00:00:00.000"),  # nuevo
+        ]
+    )
+    idx = _idx(
+        [
+            ("A", "year=2024", "2024-01-01"),
+            ("B", "year=2024", "2024-01-01"),
+            ("C", "year=2024", "2024-01-01"),
+        ]
+    )
+    assert diff.same_day_updates(snap, idx) == 1
+    # Se descargan igual: el conteo sólo informa.
+    assert diff.ids_to_fetch(snap, idx) == ["A", "B", "N"]

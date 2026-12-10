@@ -9,6 +9,7 @@ from types import TracebackType
 import duckdb
 import pandas as pd
 
+from secop import history
 from secop.bases import BASES, CONTRATOS, INTERADMINISTRATIVOS, Base
 from secop.config import Settings, get_settings
 from secop.query.combined import COMBINED_VIEW, CombinedView, combined_view_sql
@@ -30,8 +31,10 @@ class QueryEngine:
     Vistas: ``contratos`` e ``interadministrativos`` (cada una lee sólo su
     archivo de las carpetas ``year=*``), ``contratos_todos`` (ambas bases unidas,
     ver ``secop.query.combined``) y, si hay versiones reemplazadas,
-    ``contratos_historial`` e ``interadministrativos_historial``. Una vista sólo
-    existe si hay archivos (ver ``has_view``).
+    ``contratos_historial`` e ``interadministrativos_historial``, más
+    ``*_historial_formato`` (versiones que sólo difieren por formato del origen,
+    ver ``secop.noise``). Una vista sólo existe si hay archivos (ver
+    ``has_view``).
 
     Úsese como context manager::
 
@@ -47,12 +50,13 @@ class QueryEngine:
     ) -> None:
         self._con = connection
         self.globs = dict(globs)
+        #: Vista de historial -> glob (incluye ``*_historial_formato``).
         self.history_globs = dict(history_globs or {})
         self.views: set[str] = set()
         for base_name, glob in self.globs.items():
             self._create_view_if_files(BASES[base_name].name, glob)
-        for base_name, glob in self.history_globs.items():
-            self._create_view_if_files(BASES[base_name].history_view, glob)
+        for view_name, glob in self.history_globs.items():
+            self._create_view_if_files(view_name, glob, dedup=history.DEDUP_KEY)
         self._create_combined_view()
 
     def _columns(self, view: str) -> set[str]:
@@ -86,15 +90,31 @@ class QueryEngine:
         if name not in self.views:
             raise LookupError(f"No hay datos para la vista {name!r} en este origen")
 
-    def _create_view_if_files(self, name: str, glob: str) -> None:
+    def _create_view_if_files(
+        self, name: str, glob: str, dedup: list[str] | None = None
+    ) -> None:
+        """Vista sobre ``glob`` si hay archivos.
+
+        Con ``dedup`` muestra una sola fila por esas columnas (la de primera
+        detección): el historial se escribe en archivos nuevos por anexo y un
+        reintento puede repetir una versión. Nunca lee respaldos (``backup/``):
+        con ``--path`` el glob es recursivo y los encontraría.
+        """
         if not self._glob_has_files(glob):
             logger.debug("Sin archivos para la vista %s (%s)", name, glob)
             return
-        self._con.execute(
+        sql = (
             f"CREATE OR REPLACE VIEW {name} AS "
-            f"SELECT * FROM read_parquet('{_q(glob)}', "
-            f"hive_partitioning => true, union_by_name => true)"
+            f"SELECT * EXCLUDE (filename) FROM read_parquet('{_q(glob)}', "
+            f"hive_partitioning => true, union_by_name => true, filename => true) "
+            f"WHERE NOT contains(replace(filename, '\\', '/'), '/backup/')"
         )
+        if dedup:
+            sql += (
+                f" QUALIFY row_number() OVER (PARTITION BY {', '.join(dedup)} "
+                f"ORDER BY {history.COL_DETECTADO}) = 1"
+            )
+        self._con.execute(sql)
         self.views.add(name)
 
     def _glob_has_files(self, glob: str) -> bool:
@@ -127,11 +147,12 @@ class QueryEngine:
             b.name: f"{root}/{b.lake_prefix}/year=*/{b.data_file}"
             for b in BASES.values()
         }
-        history = {
-            b.name: f"{root}/{b.history_prefix}/detectado=*/{b.data_file}"
-            for b in BASES.values()
-        }
-        return globs, history
+        hist: dict[str, str] = {}
+        for b in BASES.values():
+            suffix = history.history_glob_suffix(b)
+            hist[b.history_view] = f"{root}/{b.history_prefix}/{suffix}"
+            hist[b.format_history_view] = f"{root}/{b.format_history_prefix}/{suffix}"
+        return globs, hist
 
     @staticmethod
     def _globs_local(
@@ -144,15 +165,23 @@ class QueryEngine:
             base_dir = Path(path) if path else settings.local_data_dir / prefix
             return base_dir.as_posix().rstrip("/")
 
+        def history_glob(prefix: str, suffix: str) -> str:
+            # Con --path se busca la carpeta del historial por nombre (así no se
+            # mezcla con otros prefijos bajo la misma raíz).
+            if path:
+                return f"{root(prefix)}/**/{prefix.rsplit('/', 1)[-1]}/{suffix}"
+            return f"{root(prefix)}/{suffix}"
+
         globs = {
             b.name: f"{root(b.lake_prefix)}/**/year=*/{b.data_file}"
             for b in BASES.values()
         }
-        history = {
-            b.name: f"{root(b.history_prefix)}/**/detectado=*/{b.data_file}"
-            for b in BASES.values()
-        }
-        return globs, history
+        hist: dict[str, str] = {}
+        for b in BASES.values():
+            suffix = history.history_glob_suffix(b)
+            hist[b.history_view] = history_glob(b.history_prefix, suffix)
+            hist[b.format_history_view] = history_glob(b.format_history_prefix, suffix)
+        return globs, hist
 
     @staticmethod
     def _configure_r2(con: duckdb.DuckDBPyConnection, settings: Settings) -> str:

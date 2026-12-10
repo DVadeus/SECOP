@@ -11,6 +11,7 @@ import json
 import logging
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 
 from secop.bases import CONTRATOS, Base
 from secop.config import DEFAULT_START_YEAR
@@ -31,6 +32,15 @@ class PipelineState:
     last_run_utc: str | None = None
     row_counts: dict[str, int] = field(default_factory=dict)
     schema_version: str | None = None
+    #: Ids que la última corrida dejó sin descargar por su presupuesto de tiempo.
+    pendientes: int = 0
+    #: Ids que la última corrida vio "actualizados" sólo por la hora del mismo día
+    #: (muchos = posible cambio de formato del origen).
+    actualizaciones_mismo_dia: int = 0
+    #: Avance de la revisión completa mensual (``secop.review``): ``ciclo``
+    #: (mes en que empezó, ``YYYY-MM``), ``hechos`` (unidades aplicadas) y
+    #: ``completa``.
+    revision: dict[str, Any] = field(default_factory=dict)
 
     @property
     def watermark(self) -> datetime | None:

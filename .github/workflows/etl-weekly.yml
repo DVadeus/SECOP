@@ -21,8 +21,10 @@ permissions:
 jobs:
   etl:
     runs-on: ubuntu-latest
-    # La foto ligera del origen tarda ~10 min; el resto depende de cuánto cambió.
-    timeout-minutes: 120
+    # Red de seguridad: cada paso tiene su propio límite y los pasos largos un
+    # presupuesto (--max-minutos) que los hace terminar limpios antes. Antes el
+    # job de 120 min se cancelaba a medias (corridas #8 a #14, ver CLAUDE.md).
+    timeout-minutes: 270
     env:
       SOCRATA_APP_TOKEN: ${{ secrets.SOCRATA_APP_TOKEN }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -30,10 +32,10 @@ jobs:
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       R2_BUCKET: ${{ secrets.R2_BUCKET }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Instalar uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
@@ -42,17 +44,34 @@ jobs:
 
       - name: Incremental contratos
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.year == '' }}
-        # Un reintento: el origen se recarga a diario y, si ocurre durante la
-        # foto, la corrida aborta sin escribir nada (es idempotente).
-        run: uv run secop etl incremental || (sleep 900 && uv run secop etl incremental)
+        # Presupuesto de 90 min: deja de descargar antes, aplica lo bajado, cierra
+        # estado y marca, y lo que falte sigue la semana siguiente (pendientes).
+        # Un reintento SÓLO si el origen se recargó durante la foto (código 75: la
+        # corrida aborta antes de escribir). Peor caso: ~10 + 15 de espera + 90.
+        timeout-minutes: 125
+        run: >-
+          ./.github/scripts/con-reintento.sh
+          uv run secop etl incremental --max-minutos 90
 
       - name: Incremental interadministrativos
-        # always(): corre aunque falle el paso de contratos (bases independientes).
+        # always(): corre aunque falle el paso de contratos (bases independientes:
+        # no comparten archivos, índice ni estado).
         if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.year == '') }}
+        timeout-minutes: 25
         run: >-
+          ./.github/scripts/con-reintento.sh
           uv run secop etl incremental --base interadministrativos
-          || (sleep 900 && uv run secop etl incremental --base interadministrativos)
+
+      - name: Revisión completa mensual de contratos
+        # Sólo si los pasos anteriores terminaron bien (nunca junto a un proceso de
+        # contratos interrumpido). Si la revisión del mes ya está completa, no hace
+        # nada; si no, avanza 90 min y continúa la semana siguiente. Una recarga
+        # del origen se maneja dentro (la unidad queda pendiente): sin reintento.
+        if: ${{ success() && (github.event_name != 'workflow_dispatch' || inputs.year == '') }}
+        timeout-minutes: 105
+        run: uv run secop etl revisar --max-minutos 90
 
       - name: Re-procesar un año
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.year != '' }}
+        timeout-minutes: 120
         run: uv run secop etl backfill --year "${{ inputs.year }}" --force

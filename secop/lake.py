@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 
 import pandas as pd
 
-from secop import history, schema
+from secop import history, noise, schema
 from secop.bases import CONTRATOS, Base, SchemaSpec
 from secop.storage.base import ObjectStore
 
@@ -155,14 +155,22 @@ def merge_versions(
     if base.key not in combined.columns:
         return MergeResult(rows=combined, superseded=combined.iloc[0:0])
 
+    # Tras el concat, las filas existentes ocupan las primeras posiciones.
+    n_existing = len(frames[0]) if existing is not None and not existing.empty else 0
+    existing_keys = set(combined[base.key].iloc[:n_existing])
     combined = _sort_by_version(combined, base)
     winner = ~combined.duplicated(subset=[base.key], keep="last")
     superseded = _changed_losers(combined, winner, base.key)
+    from_incoming = combined.index >= n_existing
+    new_ids = winner & from_incoming & ~combined[base.key].isin(existing_keys)
+    applied = int(new_ids.sum()) + int((superseded.index < n_existing).sum())
     return MergeResult(
         rows=combined[winner].reset_index(drop=True),
         superseded=superseded.reset_index(drop=True),
-        # Con foto + diff sólo llega lo nuevo o cambiado: cuenta todo lo que llega.
-        applied=len(incoming),
+        # Sin contratos nuevos ni versiones existentes reemplazadas, la partición
+        # quedaría idéntica: no se reescribe (p.ej. un año de la revisión mensual).
+        changed=applied > 0,
+        applied=applied,
     )
 
 
@@ -275,6 +283,54 @@ def write_partition(
     return len(df)
 
 
+def _record_superseded(
+    store: ObjectStore,
+    partition: str,
+    result: MergeResult,
+    detected_at: datetime | None,
+    base: Base,
+    hidden_motivo: str | None = None,
+) -> None:
+    """Versiones reemplazadas al historial; las de sólo formato, al archivo aparte.
+
+    En bases agrupadas la versión es el contrato completo (varias filas sin
+    pareja 1:1), así que todo va al historial. Con ``hidden_motivo`` (revisión
+    completa), los cambios reales cuya columna de versión no cambió se
+    registran con ese motivo: el origen los hizo sin actualizar la fecha.
+    """
+    superseded = result.superseded
+    if superseded.empty:
+        return
+    is_format = pd.Series(False, index=superseded.index)
+    is_hidden = pd.Series(False, index=superseded.index)
+    if not base.grouped and base.key in superseded.columns:
+        winners = result.rows.drop_duplicates(base.key).set_index(base.key)
+        matched = winners.reindex(superseded[base.key]).reset_index()
+        is_format = noise.format_only(superseded, matched, base).set_axis(
+            superseded.index
+        )
+        if hidden_motivo and base.version_column in superseded.columns:
+            v = base.version_column
+            same = noise.equal(superseded[v], matched[v].set_axis(superseded.index))
+            is_hidden = same & ~is_format
+    common = {"partition": partition, "detected_at": detected_at, "base": base}
+    history.append(
+        store,
+        superseded[~is_format & ~is_hidden],
+        motivo=history.MOTIVO_VERSION,
+        **common,
+    )
+    if hidden_motivo:
+        history.append(store, superseded[is_hidden], motivo=hidden_motivo, **common)
+    history.append(
+        store,
+        superseded[is_format],
+        motivo=history.MOTIVO_FORMATO,
+        archive=True,
+        **common,
+    )
+
+
 def _apply_merge(
     store: ObjectStore,
     partition: str,
@@ -282,18 +338,12 @@ def _apply_merge(
     incoming: pd.DataFrame,
     detected_at: datetime | None,
     base: Base,
+    hidden_motivo: str | None = None,
 ) -> MergeResult:
     result = merge_versions(existing, incoming, base)
     # Historial ANTES que la partición: si la escritura de la partición falla,
     # la versión reemplazada ya está a salvo (y append es idempotente).
-    history.append(
-        store,
-        result.superseded,
-        partition=partition,
-        motivo=history.MOTIVO_VERSION,
-        detected_at=detected_at,
-        base=base,
-    )
+    _record_superseded(store, partition, result, detected_at, base, hidden_motivo)
     if result.changed:
         write_partition(store, partition, result.rows, base)
     else:
@@ -308,6 +358,7 @@ def upsert(
     *,
     detected_at: datetime | None = None,
     base: Base = CONTRATOS,
+    hidden_motivo: str | None = None,
 ) -> MergeResult:
     """Fusiona ``new_rows`` con la partición existente (si la hay) y reescribe.
 
@@ -315,7 +366,9 @@ def upsert(
     Si nada cambió, la partición no se reescribe (``result.changed`` es falso).
     """
     existing = read_partition(store, partition, base)
-    return _apply_merge(store, partition, existing, new_rows, detected_at, base)
+    return _apply_merge(
+        store, partition, existing, new_rows, detected_at, base, hidden_motivo
+    )
 
 
 def upsert_partition(

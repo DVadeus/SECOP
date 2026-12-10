@@ -9,8 +9,9 @@ fecha de actualización. Sólo se ven comparando el contenido.
 Una vez al mes, la revisión baja el dataset completo por meses de la fecha de
 partición (más la "cola": fechas nulas, previas o futuras) y lo fusiona con
 ``lake.upsert``, donde el hash de contenido decide qué cambió. Lo que cambió
-sin nueva fecha va al historial con motivo ``cambio_sin_fecha``; lo que sólo
-es formato, al archivo aparte. Nunca borra.
+sin nueva fecha va al historial con motivo ``cambio_sin_fecha``; las versiones
+que sólo difieren por formato se descartan (``secop.noise``). Nunca borra
+contratos.
 
 Es reanudable: respeta un presupuesto de tiempo, aplica cada trimestre al
 terminarlo y guarda el avance en el estado (``PipelineState.revision``). Un

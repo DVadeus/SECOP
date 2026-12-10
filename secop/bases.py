@@ -103,15 +103,6 @@ class Base:
         """Nombre de la vista de historial en DuckDB."""
         return f"{self.name}_historial"
 
-    @property
-    def format_history_prefix(self) -> str:
-        """Archivo aparte para versiones que sólo difieren por formato del origen."""
-        return f"{self.history_prefix}_formato"
-
-    @property
-    def format_history_view(self) -> str:
-        return f"{self.name}_historial_formato"
-
 
 #: Contratos SECOP II (``jbjy-vk9h``): la base original, sin cambios de rutas.
 CONTRATOS = Base(

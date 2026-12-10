@@ -12,9 +12,10 @@ columna, cada diferencia con la versión que la reemplazó es de este tipo:
 * columna rellenada en bloque (``Base.bulk_filled_columns``) que estaba vacía;
 * columna reetiquetada a nulo (``Base.relabeled_null_columns``).
 
-Esas versiones no se borran: van a un archivo aparte
-(``Base.format_history_prefix``) para que el historial muestre sólo cambios con
-información.
+Esas versiones no aportan información frente a la que las reemplazó, así que
+no se guardan: ``lake._record_superseded`` las descarta y el historial queda
+sólo con cambios de fondo. Hasta el 2026-12-10 iban a un archivo aparte; el
+usuario decidió borrarlo y no guardarlas más por el costo de R2.
 """
 
 from __future__ import annotations

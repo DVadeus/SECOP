@@ -71,6 +71,18 @@ class RunResult:
     #: Ids "actualizados" sólo por la hora del mismo día (posible cambio de
     #: formato del origen; ver ``diff.same_day_updates``).
     same_day_updates: int = 0
+    #: Versiones reemplazadas de sólo formato descartadas (``secop.noise``).
+    format_discarded: int = 0
+
+
+@dataclass(slots=True)
+class Applied:
+    """Totales de aplicar lo acopiado al lake."""
+
+    #: Contratos aplicados (nuevos o actualizados).
+    contracts: int = 0
+    #: Versiones reemplazadas de sólo formato descartadas.
+    format_discarded: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -272,10 +284,10 @@ def _apply_batch(
     df: pd.DataFrame,
     detected_at: datetime,
     base: Base = CONTRATOS,
-) -> tuple[pd.DataFrame, dict[str, int], int]:
-    """Escribe un lote en el lake sin borrar nada.
+) -> tuple[pd.DataFrame, dict[str, int], Applied]:
+    """Escribe un lote en el lake sin borrar contratos.
 
-    Devuelve (índice, filas totales por partición reescrita, contratos aplicados).
+    Devuelve (índice, filas totales por partición reescrita, totales aplicados).
     """
     with Spool() as spool:
         stage_batch(spool, idx, df, base)
@@ -289,14 +301,14 @@ def apply_spool(
     detected_at: datetime,
     base: Base,
     hidden_motivo: str | None = None,
-) -> tuple[pd.DataFrame, dict[str, int], int]:
+) -> tuple[pd.DataFrame, dict[str, int], Applied]:
     """Aplica lo acopiado con las reglas entre particiones: una escritura por partición.
 
-    Devuelve (índice, filas totales por partición reescrita, contratos aplicados).
+    Devuelve (índice, filas totales por partición reescrita, totales aplicados).
     ``hidden_motivo`` lo usa la revisión completa (ver ``lake._record_superseded``).
     """
     written: dict[str, int] = {}
-    applied = 0
+    applied = Applied()
     lost_date = spool.read_lost_date()
     if not lost_date.empty:
         history.append(
@@ -317,7 +329,8 @@ def apply_spool(
             hidden_motivo=hidden_motivo,
         )
         idx = id_index.replace_partition(idx, partition, merged.rows, base)
-        applied += merged.applied
+        applied.contracts += merged.applied
+        applied.format_discarded += merged.format_discarded
         if merged.changed:
             written[partition] = len(merged.rows)
     # Después de escribir las versiones con fecha: sacar sus copias de unknown.
@@ -342,10 +355,14 @@ def apply_spool(
     return idx, written, applied
 
 
-def record_result(result: RunResult, written: dict[str, int], applied: int = 0) -> None:
+def record_result(
+    result: RunResult, written: dict[str, int], applied: Applied | None = None
+) -> None:
     # Una partición reescrita en varios lotes queda con su tamaño final.
     result.partitions.update(written)
-    result.contracts_written += applied
+    if applied is not None:
+        result.contracts_written += applied.contracts
+        result.format_discarded += applied.format_discarded
 
 
 # --------------------------------------------------------------------------- #

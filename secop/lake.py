@@ -121,12 +121,15 @@ class MergeResult:
 
     #: Versión vigente de cada contrato (una fila, o varias en bases agrupadas).
     rows: pd.DataFrame
-    #: Versiones perdedoras cuyo contenido difiere de la vigente (van al historial).
+    #: Versiones perdedoras cuyo contenido difiere de la vigente (van al historial,
+    #: salvo las de sólo formato, que se descartan).
     superseded: pd.DataFrame
     #: ``False`` si la partición quedaría idéntica (no hace falta reescribirla).
     changed: bool = True
     #: Contratos aplicados (nuevos o actualizados) en esta fusión.
     applied: int = 0
+    #: Versiones reemplazadas de sólo formato que se descartaron (``secop.noise``).
+    format_discarded: int = 0
 
 
 def merge_versions(
@@ -290,8 +293,12 @@ def _record_superseded(
     detected_at: datetime | None,
     base: Base,
     hidden_motivo: str | None = None,
-) -> None:
-    """Versiones reemplazadas al historial; las de sólo formato, al archivo aparte.
+) -> int:
+    """Versiones reemplazadas al historial; las de sólo formato se descartan.
+
+    Una versión de sólo formato (``secop.noise``) no aporta información frente a
+    la que la reemplazó, así que no se guarda (decisión del usuario del
+    2026-12-10: costo de R2). Devuelve cuántas se descartaron.
 
     En bases agrupadas la versión es el contrato completo (varias filas sin
     pareja 1:1), así que todo va al historial. Con ``hidden_motivo`` (revisión
@@ -300,7 +307,7 @@ def _record_superseded(
     """
     superseded = result.superseded
     if superseded.empty:
-        return
+        return 0
     is_format = pd.Series(False, index=superseded.index)
     is_hidden = pd.Series(False, index=superseded.index)
     if not base.grouped and base.key in superseded.columns:
@@ -322,13 +329,15 @@ def _record_superseded(
     )
     if hidden_motivo:
         history.append(store, superseded[is_hidden], motivo=hidden_motivo, **common)
-    history.append(
-        store,
-        superseded[is_format],
-        motivo=history.MOTIVO_FORMATO,
-        archive=True,
-        **common,
-    )
+    discarded = int(is_format.sum())
+    if discarded:
+        logger.info(
+            "%s/%s: %d versiones de sólo formato descartadas",
+            partition,
+            base.data_file,
+            discarded,
+        )
+    return discarded
 
 
 def _apply_merge(
@@ -343,7 +352,9 @@ def _apply_merge(
     result = merge_versions(existing, incoming, base)
     # Historial ANTES que la partición: si la escritura de la partición falla,
     # la versión reemplazada ya está a salvo (y append es idempotente).
-    _record_superseded(store, partition, result, detected_at, base, hidden_motivo)
+    result.format_discarded = _record_superseded(
+        store, partition, result, detected_at, base, hidden_motivo
+    )
     if result.changed:
         write_partition(store, partition, result.rows, base)
     else:

@@ -6,7 +6,6 @@ Comandos:
 * ``secop etl incremental``  — actualización incremental (la usa GitHub Actions)
 * ``secop etl reparar``      — corrige datos escritos por versiones anteriores
 * ``secop etl revisar``      — revisión completa mensual (cambios sin nueva fecha)
-* ``secop etl separar-formato`` — migración única del ruido de formato del historial
 * ``secop query``            — consulta el lake por filtros y exporta a Excel/CSV
 * ``secop sql``              — SQL DuckDB crudo sobre las vistas de todas las bases
 * ``secop historial``        — versiones reemplazadas de contratos, por NIT
@@ -239,45 +238,6 @@ def etl_revisar(
         )
 
 
-@etl_app.command("separar-formato")
-def etl_separar_formato(
-    aplicar: Annotated[
-        bool,
-        typer.Option(help="Mover las versiones (por defecto sólo se informa)."),
-    ] = False,
-    desde: Annotated[
-        str, typer.Option(help="Primer día de detección a revisar (AAAA-MM-DD).")
-    ] = "2026-10-26",
-    hasta: Annotated[
-        str | None, typer.Option(help="Último día de detección (por defecto, todos).")
-    ] = None,
-    target: Annotated[str, typer.Option(help="Destino: 'r2' o 'local'.")] = "r2",
-) -> None:
-    """Separa del historial de contratos las versiones que sólo difieren por formato.
-
-    Migración única por el cambio de formato del origen de oct-2026: las mueve,
-    sin borrarlas, a raw/contratos_historial_formato/ (motivo
-    cambio_formato_origen). Respalda antes los archivos de historial que toca.
-    """
-    from secop.separate import separate_format
-
-    report = separate_format(_store(target), apply=aplicar, since=desde, until=hasta)
-    table = Table(title="Versiones reemplazadas por día de detección")
-    for col in ("detectado", "revisadas", "sólo formato", "%"):
-        table.add_column(col, justify="right")
-    for day, (n, fmt) in sorted(report.by_day.items()):
-        table.add_row(day, f"{n:,}", f"{fmt:,}", f"{fmt / n * 100:.1f}" if n else "-")
-    console.print(table)
-    console.print(
-        f"Total: {report.candidates:,} revisadas, [bold]{report.format_only:,}[/bold] "
-        "de sólo formato"
-    )
-    if not report.applied:
-        console.print("[yellow]Sólo informe. Usa --aplicar para moverlas.[/yellow]")
-        return
-    console.print(f"Respaldo en: {report.backup_prefix}/")
-
-
 def _print_run_result(result: object) -> None:
     from secop.pipeline import RunResult
 
@@ -294,6 +254,11 @@ def _print_run_result(result: object) -> None:
         "Contratos escritos (nuevos o actualizados): "
         f"[bold]{result.contracts_written:,}[/bold]"
     )
+    if result.format_discarded:
+        console.print(
+            "Versiones de sólo formato descartadas (no van al historial): "
+            f"{result.format_discarded:,}"
+        )
     console.print(f"Watermark: [bold]{_watermark_text(result.new_watermark)}[/bold]")
     if result.pending:
         console.print(

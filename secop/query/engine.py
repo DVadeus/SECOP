@@ -31,10 +31,8 @@ class QueryEngine:
     Vistas: ``contratos`` e ``interadministrativos`` (cada una lee sólo su
     archivo de las carpetas ``year=*``), ``contratos_todos`` (ambas bases unidas,
     ver ``secop.query.combined``) y, si hay versiones reemplazadas,
-    ``contratos_historial`` e ``interadministrativos_historial``, más
-    ``*_historial_formato`` (versiones que sólo difieren por formato del origen,
-    ver ``secop.noise``). Una vista sólo existe si hay archivos (ver
-    ``has_view``).
+    ``contratos_historial`` e ``interadministrativos_historial``. Una vista sólo
+    existe si hay archivos (ver ``has_view``).
 
     Úsese como context manager::
 
@@ -50,7 +48,7 @@ class QueryEngine:
     ) -> None:
         self._con = connection
         self.globs = dict(globs)
-        #: Vista de historial -> glob (incluye ``*_historial_formato``).
+        #: Vista de historial -> glob.
         self.history_globs = dict(history_globs or {})
         self.views: set[str] = set()
         for base_name, glob in self.globs.items():
@@ -147,11 +145,10 @@ class QueryEngine:
             b.name: f"{root}/{b.lake_prefix}/year=*/{b.data_file}"
             for b in BASES.values()
         }
-        hist: dict[str, str] = {}
-        for b in BASES.values():
-            suffix = history.history_glob_suffix(b)
-            hist[b.history_view] = f"{root}/{b.history_prefix}/{suffix}"
-            hist[b.format_history_view] = f"{root}/{b.format_history_prefix}/{suffix}"
+        hist = {
+            b.history_view: f"{root}/{b.history_prefix}/{history.history_glob_suffix(b)}"
+            for b in BASES.values()
+        }
         return globs, hist
 
     @staticmethod
@@ -176,11 +173,12 @@ class QueryEngine:
             b.name: f"{root(b.lake_prefix)}/**/year=*/{b.data_file}"
             for b in BASES.values()
         }
-        hist: dict[str, str] = {}
-        for b in BASES.values():
-            suffix = history.history_glob_suffix(b)
-            hist[b.history_view] = history_glob(b.history_prefix, suffix)
-            hist[b.format_history_view] = history_glob(b.format_history_prefix, suffix)
+        hist = {
+            b.history_view: history_glob(
+                b.history_prefix, history.history_glob_suffix(b)
+            )
+            for b in BASES.values()
+        }
         return globs, hist
 
     @staticmethod

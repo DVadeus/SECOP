@@ -33,9 +33,6 @@ MOTIVO_FECHA_COMPLETADA = "fecha_completada"
 #: El origen quitó la fecha de inicio a un contrato que ya la tenía en el lake;
 #: la versión con fecha se conserva y la nueva (sin fecha) queda aquí.
 MOTIVO_FECHA_ELIMINADA = "fecha_eliminada_en_origen"
-#: La versión reemplazada sólo difería por formato del origen (``secop.noise``);
-#: va al archivo aparte ``Base.format_history_prefix``, no al historial.
-MOTIVO_FORMATO = "cambio_formato_origen"
 #: La revisión completa mensual encontró un cambio real que el origen hizo sin
 #: actualizar su columna de versión (``ultima_actualizacion`` igual).
 MOTIVO_SIN_FECHA = "cambio_sin_fecha"
@@ -64,19 +61,13 @@ def part_key(
     partition: str,
     motivo: str,
     base: Base = CONTRATOS,
-    *,
-    archive: bool = False,
 ) -> str:
-    """Clave de un archivo nuevo de historial (sin ``=`` en el nombre: Hive).
-
-    Con ``archive`` va al archivo de cambios de formato del origen.
-    """
+    """Clave de un archivo nuevo de historial (sin ``=`` en el nombre: Hive)."""
     day = detected_at.astimezone(UTC).date().isoformat()
     stamp = datetime.now(UTC).strftime("%H%M%S%f")
     year = partition.removeprefix("year=")
     name = f"{file_stem(base)}-{stamp}-{year}-{motivo}.parquet"
-    prefix = base.format_history_prefix if archive else base.history_prefix
-    return f"{prefix}/detectado={day}/{name}"
+    return f"{base.history_prefix}/detectado={day}/{name}"
 
 
 def history_glob_suffix(base: Base = CONTRATOS) -> str:
@@ -124,19 +115,17 @@ def append(
     motivo: str,
     detected_at: datetime | None = None,
     base: Base = CONTRATOS,
-    archive: bool = False,
 ) -> int:
     """Anexa ``rows`` al historial en un archivo nuevo. Devuelve cuántas filas escribió.
 
     No lee ni reescribe lo ya registrado. Si un reintento vuelve a anexar la
-    misma versión, las vistas la muestran una sola vez (``DEDUP_KEY``). Con
-    ``archive`` las escribe en el archivo de cambios de formato del origen.
+    misma versión, las vistas la muestran una sola vez (``DEDUP_KEY``).
     """
     if rows.empty:
         return 0
     detected_at = detected_at or datetime.now(UTC)
     batch = prepare(rows, partition=partition, motivo=motivo, detected_at=detected_at)
-    key = part_key(detected_at, partition, motivo, base, archive=archive)
+    key = part_key(detected_at, partition, motivo, base)
     write_part(store, key, batch)
     logger.info(
         "Historial %s: +%d versiones (%s, %s)", key, len(batch), partition, motivo

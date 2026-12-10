@@ -30,8 +30,9 @@ legacy `part-*.parquet` are ignored.
 `raw/contratos_historial/detectado=YYYY-MM-DD/<stem>-<HHMMSSffffff>-<year>-<motivo>.parquet`
 — replaced versions per base (`<stem>` = `data` or `interadministrativos`), with `year`
 (partition of origin), `historial_motivo`, `historial_detectado_utc`, `historial_hash`.
-Append-only: every append is a new file, existing files are never rewritten (except by
-the one-off `separar-formato` migration, with backup). Files written before Dec-2026
+Append-only: every append is a new file, existing files are never rewritten (the only
+exception was the one-off `separar-formato` migration of 2026-12-10, with backup; the
+command has since been removed). Files written before Dec-2026
 are named `<data_file>` (one per day) and are still read. Views glob
 `detectado=*/<stem>*.parquet` and show each (`historial_hash`, `year`,
 `historial_motivo`) once.
@@ -40,13 +41,16 @@ are named `<data_file>` (one per day) and are still read. Views glob
 `fecha_eliminada_en_origen`, `cambio_sin_fecha` (monthly review: content changed but
 the version column did not).
 
-`raw/contratos_historial_formato/detectado=YYYY-MM-DD/…` — same layout and columns,
-motivo `cambio_formato_origen`: replaced versions that only differ by source format
-(see `incrementalStrategy.md`). Not deleted, kept apart so the history shows real
-changes. View `contratos_historial_formato`.
+Replaced versions that only differ by source format (`secop/noise.py`, see
+`incrementalStrategy.md`) are **discarded**, not stored (user decision of 2026-12-10:
+they carry no information and R2 must stay within the 10 GB free tier). The
+2,695,487 accumulated between 2026-10-26 and 2026-12-07 were moved on 2026-12-10 to
+`raw/contratos_historial_formato/` (motivo `cambio_formato_origen`), and that archive
+was deleted the same day.
 
-`backup/<timestamp>/` — backups (repair, format migration). Views exclude any path
-containing `/backup/`.
+`backup/<timestamp>/` — backups (e.g. `etl reparar`). Views exclude any path
+containing `/backup/`. All backups were deleted on 2026-12-10 for cost; measure the
+bucket and ask the user before creating new ones.
 
 Storage
 
@@ -71,6 +75,8 @@ values ("Si", "No", "No definido"), but the column is typed as a Si/No boolean, 
 Deletion
 
 Never delete a contract from the lake, even if the source no longer publishes it.
+Replaced versions go to the history; the only exception is versions that differ from
+their successor solely by source format, which are discarded (2026-12-10).
 
 Dedup — `contratos`
 

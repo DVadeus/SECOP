@@ -110,26 +110,19 @@ def test_append_empty_writes_nothing(store: LocalStore) -> None:
     assert store.list_keys("raw/contratos_historial") == []
 
 
-def test_views_ignore_backups_and_expose_the_format_archive(store: LocalStore) -> None:
+def test_views_ignore_backups(store: LocalStore) -> None:
     from secop import lake
     from secop.query import QueryEngine
 
     lake.write_new_partition(
         store, "year=2024", pd.DataFrame({"id_contrato": ["A"], "valor": [1.0]})
     )
-    common = {"partition": "year=2024", "detected_at": _AT}
     history.append(
         store,
         pd.DataFrame({"id_contrato": ["A"], "valor": [0.0]}),
+        partition="year=2024",
         motivo=history.MOTIVO_VERSION,
-        **common,
-    )
-    history.append(
-        store,
-        pd.DataFrame({"id_contrato": ["A"], "valor": [0.5]}),
-        motivo=history.MOTIVO_FORMATO,
-        archive=True,
-        **common,
+        detected_at=_AT,
     )
     # Respaldos con la misma estructura de carpetas: no deben aparecer.
     for key in store.list_keys("raw/"):
@@ -138,7 +131,5 @@ def test_views_ignore_backups_and_expose_the_format_archive(store: LocalStore) -
     with QueryEngine.from_source("local", path=store.root) as qe:
         assert len(qe.run("SELECT * FROM contratos")) == 1
         hist = qe.run("SELECT * FROM contratos_historial")
-        fmt = qe.run("SELECT * FROM contratos_historial_formato")
+        assert not qe.has_view("contratos_historial_formato")
     assert hist["valor"].tolist() == [0.0]
-    assert fmt["valor"].tolist() == [0.5]
-    assert fmt[history.COL_MOTIVO].tolist() == [history.MOTIVO_FORMATO]

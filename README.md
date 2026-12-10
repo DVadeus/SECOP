@@ -35,7 +35,7 @@ pandas DataFrame ──► Excel / CSV / Parquet
 | `secop/state.py` | Watermark (`ultima_actualizacion`) en el object store. |
 | `secop/pipeline.py` | `backfill()` (histórico, reanudable, mes a mes) e `incremental()` (con presupuesto de tiempo; acopia en disco y reescribe cada partición una vez). |
 | `secop/review.py` | Revisión completa mensual: detecta cambios que el origen hizo sin actualizar `ultima_actualizacion`. |
-| `secop/noise.py` / `secop/separate.py` | Clasificador de versiones que sólo difieren por formato del origen y migración única del historial. |
+| `secop/noise.py` | Clasificador de versiones que sólo difieren por formato del origen (se descartan, no van al historial). |
 | `secop/query/` | Motor DuckDB sobre el lake, constructor de filtros parametrizados, exportador. |
 | `secop/cli.py` | App Typer: `etl`, `query`, `historial`, `sql`, `info` (con `--base`). |
 
@@ -225,7 +225,8 @@ uv run secop sql "SELECT c.id_contrato, c.nit_entidad, i.fecha_cargue FROM contr
 Cuando un contrato cambia (llega una versión con otro contenido), el lake principal
 guarda la versión vigente y la anterior se conserva en
 `raw/contratos_historial/detectado=AAAA-MM-DD/` (un archivo nuevo por anexo; nunca se
-reescribe) con el motivo y la fecha de detección. Nunca se borra. Se consulta aparte,
+reescribe) con el motivo y la fecha de detección. Nunca se borra (sólo se descartan
+las versiones de sólo formato, ver abajo). Se consulta aparte,
 para que `secop query` no devuelva duplicados:
 
 ```bash
@@ -243,15 +244,10 @@ Motivos (`historial_motivo`): `version_reemplazada`, `fecha_completada`,
 
 Las versiones que sólo difieren por **formato del origen** (fecha que ganó la hora el
 mismo día, redondeo menor a 1, columnas ambientales rellenadas en bloque,
-`documentos_tipo` "No" → "No definido") no van al historial sino a un archivo aparte,
-`raw/contratos_historial_formato/` (vista `contratos_historial_formato` en
-`secop sql`, motivo `cambio_formato_origen`). No se borran. El historial que se
-acumuló antes de esta separación se migra una sola vez:
-
-```bash
-uv run secop etl separar-formato             # informe, sin escribir
-uv run secop etl separar-formato --aplicar   # respalda en backup/<fecha>/ y mueve
-```
+`documentos_tipo` "No" → "No definido") **se descartan**: no aportan información
+frente a la versión que las reemplazó y el bucket de R2 debe quedar dentro del plan
+gratuito (10 GB). La corrida informa cuántas descartó. Las que se acumularon entre el
+26-oct y el 7-dic de 2026 (2.695.487) se separaron y luego se borraron el 2026-12-10.
 
 ### Estado del lake
 

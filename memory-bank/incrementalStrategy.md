@@ -113,13 +113,19 @@ week before); the classifier marks 2,695,487 (71.4 %) as format-only.
 
 Format-only versions (`secop/noise.py`; every difference is: same-day datetime,
 numeric difference < 1, bulk-filled column that was empty, relabelled-to-null column)
-go to `raw/contratos_historial_formato/…` — see `datasetContract.md` — instead of the
-history. `diff.same_day_updates` counts ids "updated" only by the time of the same day
-and warns above 100,000 (they are still downloaded). The history accumulated before
-the classifier existed is migrated once with `secop etl separar-formato [--aplicar]`
-(`secop/separate.py`: report by default; with `--aplicar` it backs up the history
-files, writes the format archive first and then rewrites each history file without
-those rows, checking that the counts match). Nothing is deleted.
+are discarded (`lake._record_superseded` counts them; `RunResult.format_discarded`,
+shown by the CLI): the lake keeps the source's new version and the history only gets
+changes with information. `diff.same_day_updates` counts ids "updated" only by the
+time of the same day and warns above 100,000 (they are still downloaded).
+
+History of this decision: the 2,695,487 format-only versions accumulated between
+2026-10-26 and 2026-12-07 were first moved to `raw/contratos_historial_formato/` by a
+one-off migration (`secop etl separar-formato --aplicar`, 2026-12-10, counts checked
+against a backup). The same day the user, who cannot pay for R2 beyond the 10 GB free
+tier, decided to delete that archive and all backups and to discard format-only
+versions from then on. Without the discard, the first monthly review would have
+archived ~2.0 M more: 2,220,488 contracts without `ultima_actualizacion` keep in the
+lake the empty environmental columns the source has since filled.
 
 ---
 
@@ -131,8 +137,8 @@ Contracts are never removed from the lake, even if the source stops publishing t
 
 - Backfill always merges with existing partitions, also with `--force`.
 - Replaced versions go to `raw/contratos_historial/detectado=YYYY-MM-DD/` (see
-  `datasetContract.md`), queried with `secop historial`; format-only versions go to
-  `raw/contratos_historial_formato/`.
+  `datasetContract.md`), queried with `secop historial`. Only exception: versions that
+  differ from their successor solely by source format are discarded (2026-12-10).
 
 ---
 

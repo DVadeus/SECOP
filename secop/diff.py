@@ -132,8 +132,8 @@ def same_day_updates(
     """Cuántas "actualizaciones" sólo cambian la hora dentro del mismo día.
 
     Si son masivas (``MASS_SAME_DAY_THRESHOLD``) se avisa: suele ser un cambio
-    de formato del origen. Se descargan igual (corrección > rendimiento); el
-    historial manda esas versiones al archivo de formato (``secop.noise``).
+    de formato del origen. Se descargan igual (corrección > rendimiento); las
+    versiones reemplazadas de sólo formato se descartan (``secop.noise``).
     """
     snap = _prepare_snapshot(snapshot, base)
     con = duckdb.connect(database=":memory:")
@@ -147,8 +147,8 @@ def same_day_updates(
     if count > MASS_SAME_DAY_THRESHOLD:
         logger.warning(
             "%d contratos parecen actualizados sólo porque cambió la hora del mismo "
-            "día: posible cambio de formato del origen (se descargan igual; el "
-            "historial los separa como cambio de formato)",
+            "día: posible cambio de formato del origen (se descargan igual; las "
+            "versiones de sólo formato no van al historial)",
             count,
         )
     return count
